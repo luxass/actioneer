@@ -1,0 +1,148 @@
+namespace actioneer
+
+/// Read jobs in source order, then composite action steps under the job ID `runs`.
+/// Step indices start at zero. Only matching standalone uses keys have a source line.
+priv fn parse_workflow(content: str) -> Result<Workflow, str> {
+    try {
+        let doc = yaml.parse_with(content, yaml.Options { allow_duplicate_keys: false, validate_aliases: true })?
+        let .Some(root) = doc.root_id() else { return .Err("invalid workflow structure: missing root") }
+        if doc.kind(root) != .Map { return .Err("invalid workflow structure: expected a mapping") }
+        let name = engine_name(doc, root)?
+        let references = EngineReferences {}
+        if doc.get(root, "jobs") is .Some(node) {
+            let jobs = engine_resolve(doc, node)?
+            if doc.kind(jobs) != .Map { return .Err("invalid workflow structure: jobs must be a mapping") }
+            let next_key = doc.first_child(jobs)
+            while next_key is .Some(key) {
+                let .Some(job_id) = doc.as_str(key) else { return .Err("invalid workflow structure: expected a job ID") }
+                let .Some(value) = doc.next_child(jobs, key) else { return .Err("invalid workflow structure: missing job") }
+                engine_job(doc, content, engine_resolve(doc, value)?, job_id, mut references)?
+                next_key = doc.next_child(jobs, value)
+            }
+        }
+        if doc.get(root, "runs") is .Some(node) {
+            let runs = engine_resolve(doc, node)?
+            if !doc.is_null(runs) {
+                if doc.kind(runs) != .Map { return .Err("invalid workflow structure: runs must be a mapping") }
+                let composite = engine_scalar(doc, runs, "using")? is .Some((_, "composite"))
+                engine_steps(doc, content, runs, "runs", .None, composite, mut references)?
+            }
+        }
+        engine_assign_lines(content, mut references)
+        .Ok(Workflow { name, references: references.items })
+    } catch {
+        yaml.Error { line, col, msg, .. } => .Err("YAML parse error: $msg at line $line, column $col"),
+        EngineStructureError { message } => .Err("invalid workflow structure: $message"),
+    }
+}
+
+priv struct EngineStructureError {
+    message: str
+}
+
+priv fn engine_resolve(doc: yaml.Doc, node: yaml.NodeId) -> yaml.NodeId fails { EngineStructureError } {
+    let .Some(target) = doc.resolve(node) else { fail EngineStructureError { message: "unresolved YAML alias" } }
+    target
+}
+
+priv fn engine_scalar(doc: yaml.Doc, parent: yaml.NodeId, key: str) -> Option<(yaml.NodeId, str)> fails { EngineStructureError } {
+    let .Some(node) = doc.get(parent, key) else { return .None }
+    let target = engine_resolve(doc, node)?
+    if doc.is_null(target) { return .None }
+    let .Some(value) = doc.as_str(target) else { fail EngineStructureError { message: "$key must be a scalar" } }
+    .Some((target, value))
+}
+
+priv fn engine_name(doc: yaml.Doc, parent: yaml.NodeId) -> Option<str> fails { EngineStructureError } {
+    let .Some((_, name)) = engine_scalar(doc, parent, "name")? else { return .None }
+    .Some(name)
+}
+
+priv struct EngineReferences {
+    items: Vec<ActionReference> = []
+    // An offset claimed more than once (a shared YAML anchor) has no unique reference.
+    by_offset: Map<u64, Option<u64>> = Map.new()
+}
+
+// yaml exposes checked source views, not offsets. The shortest input prefix that
+// contains the whole scalar ends at its last byte. Decoded values live in YAML's
+// own buffer and are readable even with an empty source, so never locate those.
+priv fn engine_scalar_offset(doc: yaml.Doc, source: [u8], node: yaml.NodeId) -> Option<u64> {
+    let size = doc.as_bytes_with(source, node).len()
+    if size == 0 || !doc.as_bytes_with("", node).is_empty() { return .None }
+    let low = size
+    let high = source.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if doc.as_bytes_with(source[0..mid], node).is_empty() {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    .Some(low - size)
+}
+
+priv fn engine_push_reference(
+    doc: yaml.Doc, source: [u8], node: yaml.NodeId, move reference: ActionReference, mut references: EngineReferences
+) {
+    if engine_scalar_offset(doc, source, node) is .Some(offset) {
+        let index: Option<u64> = if references.by_offset.contains(offset) { .None } else { .Some(references.items.len()) }
+        references.by_offset.insert(offset, index)
+    }
+    references.items.push(move reference)
+}
+
+priv fn engine_assign_lines(content: str, mut references: EngineReferences) {
+    if references.by_offset.is_empty() { return }
+    let offset: u64 = 0
+    let number: u64 = 1
+    while offset < content.len() {
+        let end = content.find_from("\n", offset) ?? content.len()
+        let line = content[offset..end]
+        if engine_split_uses(line) is .Some(parts) && references.by_offset.lookup(offset + parts.start) is .Some(.Some(index)) {
+            if references.items[index].raw == line[parts.start..parts.end] {
+                references.items[index].line = .Some(number)
+                references.items[index].line_comment = engine_line_comment(line, parts)
+            }
+        }
+        offset = end + 1
+        number += 1
+    }
+}
+
+priv fn engine_job(
+    doc: yaml.Doc, source: [u8], job: yaml.NodeId, job_id: str, mut references: EngineReferences
+) fails { EngineStructureError } {
+    if doc.kind(job) != .Map { fail EngineStructureError { message: "job $job_id must be a mapping" } }
+    let job_name = engine_name(doc, job)?
+    if engine_scalar(doc, job, "uses")? is .Some((node, raw)) {
+        engine_push_reference(doc, source, node, engine_reference(raw, job_id, job_name), mut references)
+    }
+    engine_steps(doc, source, job, job_id, job_name, true, mut references)?
+}
+
+// Validate steps even for non-composite runtimes, but don't index their uses.
+priv fn engine_steps(
+    doc: yaml.Doc, source: [u8], parent: yaml.NodeId, job_id: str, job_name: Option<str>,
+    collect: bool, mut references: EngineReferences
+) fails { EngineStructureError } {
+    let .Some(node) = doc.get(parent, "steps") else { return }
+    let steps = engine_resolve(doc, node)?
+    if doc.kind(steps) != .Seq { fail EngineStructureError { message: "steps for job $job_id must be a sequence" } }
+    let next_step = doc.first_child(steps)
+    let index: u64 = 0
+    while next_step is .Some(child) {
+        let step = engine_resolve(doc, child)?
+        if doc.kind(step) != .Map { fail EngineStructureError { message: "step $index in job $job_id must be a mapping" } }
+        let name = engine_name(doc, step)?
+        if engine_scalar(doc, step, "uses")? is .Some((uses, raw)) && collect {
+            let reference = engine_reference(raw, job_id, job_name)
+            reference.step_name = name
+            reference.step_index = .Some(index)
+            engine_push_reference(doc, source, uses, move reference, mut references)
+        }
+        next_step = doc.next_child(steps, child)
+        index += 1
+    }
+}

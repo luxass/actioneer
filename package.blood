@@ -1,0 +1,14 @@
+Package {
+    name: "actioneer"
+    version: "0.2.0"
+    entry: "actioneer.main"
+    toolchain: "0.0.23"
+    src: "src"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

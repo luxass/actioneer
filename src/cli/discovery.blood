@@ -1,0 +1,164 @@
+namespace actioneer
+
+priv const ACTION_MANIFESTS: [str; 2] = ["action.yml", "action.yaml"]
+
+priv fn cli_is_yaml(path: str) -> bool {
+    let extension = std.path.extension_in(std.path.host_flavor(), path) ?? ""
+    extension == "yml" || extension == "yaml"
+}
+
+priv fn cli_workflow_path(path: str) -> str {
+    // A parent component after a symlink can change where the path points.
+    if path.contains("../") || path.contains("..\\") { return path.clone() }
+    std.path.normalize_in(std.path.host_flavor(), path)
+}
+
+priv fn cli_discovery_entries(dir: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to discover workflows: $dir: ${kind.message()}"),
+    }
+    .Ok(move entries)
+}
+
+priv fn cli_collect_flat_yaml(mut files: Vec<str>, dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = cli_discovery_entries(dir)?
+    for entry in entries {
+        if !cli_is_yaml(entry.name) { continue }
+        let path = std.path.join_in(std.path.host_flavor(), dir, entry.name)
+        if entry.kind == .File || (entry.kind == .Symlink && (cli_file_kind(path) ?? .Other) == .File) {
+            files.push(cli_workflow_path(path))
+        }
+    }
+    .Ok(())
+}
+
+// Only the default actions tree is recursive. Directory entries describe the
+// link itself, so neither file nor directory symlinks extend this traversal.
+priv fn cli_collect_action_manifests(mut files: Vec<str>, actions: str) -> Result<(), str> needs { std.sys.Fs } {
+    let pending: Vec<str> = [actions.clone()]
+    while pending.try_pop() is .Some(dir) {
+        let entries = cli_discovery_entries(dir)?
+        for entry in entries {
+            if entry.kind == .Dir {
+                pending.push(std.path.join_in(std.path.host_flavor(), dir, entry.name))
+            } else if entry.kind == .File && (std.slice.any(ACTION_MANIFESTS) { name => name == entry.name }) {
+                files.push(cli_workflow_path(std.path.join_in(std.path.host_flavor(), dir, entry.name)))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn cli_default_entry(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    let entry = std.sys.Fs.lstat(path) ?? return .Other
+    entry.kind
+}
+
+priv fn cli_collect_defaults(mut files: Vec<str>, root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    for name in ACTION_MANIFESTS {
+        let path = std.path.join_in(flavor, root, name)
+        if cli_default_entry(path) == .File { files.push(cli_workflow_path(path)) }
+    }
+    let github = std.path.join_in(flavor, root, ".github")
+    if cli_default_entry(github) != .Dir { return .Ok(()) }
+    let workflows = std.path.join_in(flavor, github, "workflows")
+    if cli_default_entry(workflows) == .Dir { cli_collect_flat_yaml(mut files, workflows)? }
+    let actions = std.path.join_in(flavor, github, "actions")
+    if cli_default_entry(actions) == .Dir { cli_collect_action_manifests(mut files, actions)? }
+    .Ok(())
+}
+
+priv fn cli_collect_workflows(mut files: Vec<str>, root: str, target: str) -> Result<(), str> needs { std.sys.Fs } {
+    let resolved = std.path.join_in(std.path.host_flavor(), root, target)
+    let kind = cli_file_kind(resolved) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound || kind == .NotDir { return .Err("workflow path not found: $target") }
+            return .Err("failed to discover workflows: $target: ${kind.message()}")
+        },
+    }
+    if kind == .File {
+        if !cli_is_yaml(target) { return .Err("not a workflow file (expected .yml or .yaml): $target") }
+        files.push(cli_workflow_path(resolved))
+    } else if kind == .Dir {
+        cli_collect_flat_yaml(mut files, resolved)?
+    } else {
+        return .Err("not a file or directory: $target")
+    }
+    .Ok(())
+}
+
+/// Default discovery includes workflows and action manifests. Explicit directories stay flat.
+priv fn discover(paths: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    resolve_workflow_paths("", paths)
+}
+
+priv fn resolve_workflow_paths(root: str, paths: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    if paths.is_empty() { cli_collect_defaults(mut files, root)? }
+    for path in paths { cli_collect_workflows(mut files, root, path)? }
+    if !root.is_empty() {
+        let flavor = std.path.host_flavor()
+        let prefix = std.path.normalize_in(flavor, root)
+        for file in mut files {
+            if prefix.is_empty() || !file.starts_with(prefix) || file.len() <= prefix.len() { continue }
+            let start = prefix.len()
+            if std.path.is_sep_in(flavor, file.byte(start)) { start += 1 }
+            else if !std.path.is_sep_in(flavor, prefix.byte(start - 1)) { continue }
+            file = file[start..file.len()].clone()
+        }
+    }
+    files.sort()
+    files.dedup()
+    .Ok(files)
+}
+
+// Local calls are relative to the repository, not the calling YAML file. Check
+// containment after resolving symlinks, including a link at the manifest itself.
+priv fn local_action_manifest(root: str, call: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    if !call.starts_with("./") { return .Ok(.None) }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.join_in(flavor, root, call)
+    for name in ACTION_MANIFESTS {
+        let path = std.path.join_in(flavor, dir, name)
+        if (cli_file_kind(path) ?? .Other) != .File { continue }
+        let real = std.sys.Fs.resolve(path) ?? return .Err("cannot resolve action manifest: $path")
+        let relative = std.path.relative_in(flavor, root, real)
+        if std.path.is_abs_in(flavor, relative) || relative == ".." || relative.starts_with("../") || relative.starts_with("..\\") {
+            return .Ok(.None)
+        }
+        return .Ok(.Some(move relative))
+    }
+    .Ok(.None)
+}
+
+/// Load each discovered document once. Only an empty CLI target list permits
+/// following repository-local actions; explicit paths are a write boundary.
+priv fn load_documents(paths: Vec<str>) -> Result<Map<str, Workflow>, str> needs { std.sys.Fs } {
+    let pending = discover(paths)?
+    let documents: Map<str, Workflow> = Map.new()
+    let root: Option<str> = .None
+    if paths.is_empty() && !pending.is_empty() {
+        let canonical = std.sys.Fs.resolve(".") ?? return .Err("cannot resolve workspace root")
+        root = .Some(move canonical)
+    }
+    while pending.try_pop() is .Some(path) {
+        if documents.contains(path) { continue }
+        let source = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return .Err("cannot read workflow: $path"),
+            std.Malformed { .. } => return .Err("invalid UTF-8 in workflow: $path"),
+        }
+        let document = match parse_workflow(source) {
+            .Ok(doc) => doc,
+            .Err(message) => return .Err("$path: $message"),
+        }
+        if root is .Some(workspace) {
+            for reference in document.references {
+                if reference.kind != .LocalAction { continue }
+                if local_action_manifest(workspace, reference.raw)? is .Some(local) { pending.push(move local) }
+            }
+        }
+        documents.insert(move path, move document)
+    }
+    .Ok(move documents)
+}

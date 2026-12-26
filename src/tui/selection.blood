@@ -1,0 +1,88 @@
+namespace actioneer
+
+// Display coordinates include the blank line between workflows. Both kinds of
+// selectable row point into Scan.rows, never into a filtered copy of the plans.
+@derive(Copy, Eq)
+priv enum TuiLine {
+    Spacer,
+    Header { first: u64, count: u64 },
+    Action { index: u64 },
+}
+
+priv struct TuiList {
+    priv lines: Vec<TuiLine> = []
+    priv collapsed: Set<u64> = Set.new()
+    priv selected: Set<u64> = Set.new()
+    priv focus: u64 = 0
+    priv scroll: u64 = 0
+    priv viewport: u64 = 0
+    priv prompt: bool = false
+    priv from_width: u64 = 7
+    priv to_width: u64 = 7
+}
+
+priv fn tui_keep_focus_visible(mut list: TuiList) {
+    if list.viewport == 0 { return }
+    let first = (list.focus + 1).saturating_sub(list.viewport)
+    let last = list.lines.len().saturating_sub(list.viewport)
+    list.scroll = std.num.clamp(list.scroll, first, std.num.min(last, list.focus))
+}
+
+priv fn tui_set_viewport(mut list: TuiList, height: u64) {
+    list.viewport = height
+    tui_keep_focus_visible(mut list)
+}
+
+priv fn tui_focus_row(mut list: TuiList, target: u64) {
+    if list.lines.is_empty() { return }
+    let next = std.num.min(target, list.lines.len() - 1)
+    if list.lines[next] is .Spacer {
+        next = if next > list.focus { next + 1 } else { next - 1 }
+    }
+    list.focus = next
+    tui_keep_focus_visible(mut list)
+}
+
+// A fold only changes lines after the focused header, not its position.
+priv fn tui_rebuild(mut list: TuiList, rows: Vec<Row>) {
+    list.lines.clear()
+    let first: u64 = 0
+    while first < rows.len() {
+        let end = first + 1
+        while end < rows.len() && rows[end].path == rows[first].path { end += 1 }
+        if first > 0 { list.lines.push(.Spacer) }
+        list.lines.push(.Header { first, count: end - first })
+        if !list.collapsed.contains(first) {
+            for i in first..end { list.lines.push(.Action(i)) }
+        }
+        first = end
+    }
+    tui_focus_row(mut list, list.focus)
+}
+
+priv fn tui_list(rows: Vec<Row>) -> TuiList {
+    let list = TuiList {}
+    // Measure both columns once, including rows that may later be folded.
+    for row in rows {
+        let from = std.text.str_width(terminal.sanitize_visible(row.from_label))
+        let to = std.text.str_width(terminal.sanitize_visible(row.to_label))
+        list.from_width = std.num.clamp(from, list.from_width, 26)
+        list.to_width = std.num.clamp(to, list.to_width, 26)
+    }
+    tui_rebuild(mut list, rows)
+    list
+}
+
+priv fn tui_toggle(mut indices: Set<u64>, index: u64) {
+    if !indices.remove(index) { let _ = indices.insert(index) }
+}
+
+priv fn tui_move_target(list: TuiList, code: u32) -> Option<u64> {
+    if code == terminal.KEY_UP || code == 'k' { return .Some(list.focus.saturating_sub(1)) }
+    if code == terminal.KEY_DOWN || code == 'j' { return .Some(list.focus + 1) }
+    if code == terminal.KEY_PAGE_UP { return .Some(list.focus.saturating_sub(list.viewport)) }
+    if code == terminal.KEY_PAGE_DOWN { return .Some(list.focus + list.viewport) }
+    if code == terminal.KEY_HOME { return .Some(0) }
+    if code == terminal.KEY_END { return .Some(list.lines.len()) }
+    .None
+}

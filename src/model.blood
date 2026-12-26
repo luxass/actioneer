@@ -1,0 +1,131 @@
+namespace actioneer
+
+@derive(Copy, Eq)
+priv enum PinMode { Sha, Tag, Auto }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum UpdateLevel { Major, Minor, Patch }
+
+priv fn update_label(level: UpdateLevel) -> str {
+    match level { .Major => "major", .Minor => "minor", .Patch => "patch" }
+}
+
+priv struct Config {
+    pub pin: PinMode = .Sha
+    pub update: UpdateLevel = .Minor
+    pub skip_branches: bool = false
+    pub min_release_age: Option<CliDuration> = .None
+    pub offline: bool = false
+    pub no_cache: bool = false
+    pub mode: Option<CliOutputMode> = .None
+    pub apply: bool = false
+    pub dry_run: bool = false
+    // Internal loopback fixture only. Never accepted from CLI or TOML.
+    pub github_api: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Copy)
+priv enum ReferenceKind { Action, LocalAction, Docker, ReusableWorkflow }
+
+@derive(std.Json, Eq, Copy)
+priv enum PinKind { FullSha, ShortSha, Tag, Branch, Unpinned }
+
+@derive(std.Json, Eq, Copy)
+priv enum RefKind { Tag, Branch, Sha }
+
+@derive(std.Json)
+priv struct ActionReference {
+    pub raw: str
+    pub kind: ReferenceKind
+    pub pin_kind: PinKind
+    pub owner: Option<str> = .None
+    pub repo: Option<str> = .None
+    pub subpath: Option<str> = .None
+    pub git_ref: Option<str> = .None
+    pub step_name: Option<str> = .None
+    pub job_id: str
+    pub job_name: Option<str> = .None
+    pub step_index: Option<u64> = .None
+    pub line: Option<u64> = .None
+    pub line_comment: Option<str> = .None
+}
+
+priv struct Workflow {
+    pub name: Option<str>
+    pub references: Vec<ActionReference>
+}
+
+@derive(std.Json)
+priv struct Release {
+    pub tag_name: str
+    pub published_at: str
+    pub prerelease: bool
+}
+
+@derive(std.Json, Eq)
+priv struct ResolvedRef {
+    pub sha: str
+    pub ref_kind: RefKind
+    pub published_at: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(tag: "kind", rename_all: "kebab-case")
+priv enum PlanReason {
+    SemverBump { level: UpdateLevel },
+    RePinSha,
+    PinToSha,
+    AlreadyUpToDate,
+}
+
+@derive(std.Json)
+priv struct Plan {
+    pub from_ref: str
+    pub to_ref: str
+    pub from_version: Option<str>
+    pub to_sha: str
+    pub to_comment: Option<str>
+    pub reason: PlanReason
+}
+
+@derive(std.Json, Eq)
+priv enum CommentMatch {
+    NoComment,
+    Match,
+    Mismatch { comment: str, expected: str },
+}
+
+@derive(std.Json, Eq)
+@std.Json(tag: "kind", rename_all: "kebab-case")
+priv enum AuditIssue {
+    MutableBranch,
+    ShortSha,
+    NotShaPinned,
+    CommentMismatch { comment: str, expected: str },
+    ReleaseTooYoung { min_age: str, published_at: str },
+    SkippedBranch,
+    SecondaryReference { reference_kind: str },
+    ResolutionFailed { message: str },
+    FloatingMajorPin { pin: str },
+    ShaProvenanceUnverifiable { sha: str },
+    ShaCommentMismatch { comment: str, expected_sha: str },
+    UpdateBlockedByConfig { current_version: str, available_version: str, update_level: UpdateLevel },
+}
+
+priv struct Assessment {
+    pub current: ResolvedRef
+    pub comment_match: CommentMatch
+    pub issues: Vec<AuditIssue> = []
+    pub planned: Option<Plan> = .None
+    pub blocked: bool = false
+    pub config_blocked: bool = false
+}
+
+priv struct Row {
+    pub path: str
+    pub reference: ActionReference
+    pub plan: Plan
+    pub from_label: str
+    pub to_label: str
+}

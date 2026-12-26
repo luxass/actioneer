@@ -1,0 +1,134 @@
+namespace actioneer
+
+priv fn scan_min_age(age: Option<CliDuration>) -> Option<u64> {
+    let .Some(duration) = age else { return .None }
+    let scale: u64 = match duration.unit { "d" => 86400, "h" => 3600, _ => 60 }
+    if duration.amount > std.u64.MAX / scale { return .Some(std.u64.MAX) }
+    .Some(duration.amount * scale)
+}
+
+// Unknown publication times don't flag the current pin but cannot pass an age gate.
+priv fn scan_old_enough(date: str, now: std.time.Timestamp, min_age: Option<u64>) -> Option<bool> {
+    let .Some(seconds) = min_age else { return .Some(true) }
+    let .Ok(published) = try std.time.parse_rfc3339(date) else {
+        // Blood timestamps end in 2262. Validate far-future release dates in
+        // an equivalent Gregorian year rather than treating them as unknown.
+        if date.len() < 20 || !date.is_char_boundary(4) || !scan_digits(date[0..4]) { return .None }
+        let year = std.num.parse_u64(date[0..4]) ?? 0
+        if year <= 2262 { return .None }
+        let shifted = "${1800 + (year - 1800) % 400}${date[4..date.len()]}"
+        if (try std.time.parse_rfc3339(shifted)).is_ok() { return .Some(false) }
+        return .None
+    }
+    if now < published || seconds > std.i64.MAX.to_u64() / 1000000000 { return .Some(false) }
+    .Some(std.time.between(published, now) >= std.time.seconds(seconds.to_i64()))
+}
+
+priv struct ScanRelease {
+    tag: str
+    version: semver.Version
+    old_enough: bool
+}
+
+priv struct ReleaseCatalog {
+    state: CatalogState = .Pending
+    published: Map<str, str> = Map.new()
+    ineligible: Set<str> = Set.new()
+    stable: Vec<ScanRelease> = []
+}
+
+priv fn release_catalog(releases: Vec<Release>, age: Option<CliDuration>) -> ReleaseCatalog needs { std.sys.Clock } {
+    catalog_at(releases, std.sys.Clock.wall(), scan_min_age(age))
+}
+
+priv fn catalog_at(releases: Vec<Release>, now: std.time.Timestamp, min_age: Option<u64>) -> ReleaseCatalog {
+    let catalog = ReleaseCatalog { state: .Loaded }
+    for item in releases {
+        catalog.published.insert(item.tag_name.clone(), item.published_at.clone())
+        let eligible = !item.prerelease && (scan_old_enough(item.published_at, now, min_age) ?? false)
+        if !eligible { let _ = catalog.ineligible.insert(item.tag_name.clone()) }
+        if !item.prerelease && scan_stable_version(item.tag_name) is .Some(version) {
+            catalog.stable.push(ScanRelease { tag: item.tag_name.clone(), version, old_enough: eligible })
+        }
+    }
+    catalog.stable.sort_by { a, b => b.version.cmp(a.version) }
+    catalog
+}
+
+priv fn tag_catalog(tags: Map<str, str>) -> ReleaseCatalog {
+    let catalog = ReleaseCatalog { state: .Loaded }
+    for tag in tags.keys_view() {
+        if scan_stable_version(tag) is .Some(version) {
+            catalog.stable.push(ScanRelease { tag: tag.clone(), version, old_enough: true })
+        }
+    }
+    catalog.stable.sort_by { a, b => b.version.cmp(a.version) }
+    catalog
+}
+
+priv fn scan_allows(current: semver.Version, candidate: semver.Version, level: UpdateLevel) -> bool {
+    match level {
+        .Major => true,
+        .Minor => candidate.major == current.major,
+        .Patch => candidate.major == current.major && candidate.minor == current.minor,
+    }
+}
+
+priv fn on_version_line(line: VersionLine, version: semver.Version) -> bool {
+    line.major == version.major && (line.minor.is_none() || line.minor == .Some(version.minor))
+}
+
+priv fn latest_on_line(releases: Vec<ScanRelease>, line: VersionLine) -> Option<str> {
+    for item in releases {
+        if item.old_enough && on_version_line(line, item.version) { return .Some(item.tag.clone()) }
+    }
+    .None
+}
+
+// Auto mode moves an alias only when the target changes its written version line.
+priv fn next_line(releases: Vec<ScanRelease>, line: VersionLine, level: UpdateLevel) -> Option<(str, str)> {
+    if level == .Patch { return .None }
+    for item in releases {
+        if !item.old_enough { continue }
+        let version = item.version
+        if version.major != line.major {
+            if level != .Major || version.major < line.major { continue }
+        } else if line.minor.is_none() || version.minor <= (line.minor ?? 0) { continue }
+        let alias = if line.minor.is_some() { "v${version.major}.${version.minor}" } else { "v${version.major}" }
+        return .Some((item.tag.clone(), alias))
+    }
+    .None
+}
+
+priv fn exact_release(releases: Vec<ScanRelease>, tag: str) -> Option<str> {
+    for item in releases {
+        if item.old_enough && item.tag == tag { return .Some(tag.clone()) }
+    }
+    .None
+}
+
+priv fn newer_release(releases: Vec<ScanRelease>, current: semver.Version, level: UpdateLevel) -> Option<str> {
+    for item in releases {
+        if item.version.cmp_precedence(current) != .Greater { break }
+        if item.old_enough && scan_allows(current, item.version, level) { return .Some(item.tag.clone()) }
+    }
+    .None
+}
+
+priv fn available_at_level(releases: Vec<ScanRelease>, pin: WrittenPin, floating: bool, level: UpdateLevel) -> Option<str> {
+    match pin.version {
+        .Exact(current) => newer_release(releases, current, level),
+        .Floating(line) if floating => next_line(releases, line, level).map { move target => target.0 },
+        _ => .None,
+    }
+}
+
+priv fn scan_audit_level(releases: Vec<ScanRelease>, pin: WrittenPin, kind: PinKind, config: Config, mut report: Assessment) {
+    if config.update == .Major { return }
+    let floating = config.pin == .Auto && kind == .Tag
+    if available_at_level(releases, pin, floating, config.update).is_some() { return }
+    if available_at_level(releases, pin, floating, .Major) is .Some(latest) {
+        report.config_blocked = true
+        report.issues.push(.UpdateBlockedByConfig { current_version: pin.tag.clone(), available_version: latest, update_level: config.update })
+    }
+}

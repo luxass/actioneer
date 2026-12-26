@@ -1,0 +1,211 @@
+namespace actioneer
+
+@derive(std.Json, Copy)
+priv struct Stats {
+    pub workflows: u64 = 0
+    pub references: u64 = 0
+    pub primary: u64 = 0
+    pub secondary: u64 = 0
+    pub issues: u64 = 0
+    pub planned: u64 = 0
+    pub blocked: u64 = 0
+    pub config_blocked: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Located {
+    pub workflow_path: str
+    pub reference: ActionReference
+}
+
+@derive(std.Json)
+priv struct Resolution {
+    pub located: Located
+    pub current: ResolvedRef
+    pub comment_match: CommentMatch
+}
+
+@derive(std.Json)
+priv struct ReferenceReport {
+    pub resolved: Resolution
+    pub issues: Vec<AuditIssue>
+    pub planned: Option<Plan>
+}
+
+@derive(std.Json)
+priv struct WorkflowReport {
+    pub path: str
+    pub name: Option<str>
+    pub references: Vec<ReferenceReport> = []
+}
+
+@derive(std.Json)
+priv struct AuditReport {
+    pub workflows: Vec<WorkflowReport> = []
+    pub stats: Stats = Stats {}
+}
+
+priv struct Scan {
+    pub audit: AuditReport = AuditReport {}
+    pub rows: Vec<Row> = []
+    pub unresolved: u64 = 0
+    pub first_failure: str = ""
+}
+
+// Keep directories for action manifests that share the same filename.
+priv fn workflow_label(path: str) -> str {
+    let prefix = ".github/workflows/"
+    if path.starts_with(prefix) { return path[prefix.len()..].clone() }
+    path.clone()
+}
+
+priv fn truncate_label(label: str, width: u64) -> str {
+    if width == 0 { return "" }
+    if std.text.char_count(label) <= width { return label.clone() }
+    if (try label.find(" (")) is .Ok(paren) && std.text.char_count(label[..paren]) + 4 <= width {
+        return "${label[..paren]} (…)"
+    }
+    let end: u64 = 0
+    for _ in 1..width { end += std.text.decode_char(label, end).len }
+    return "${label[..end]}…"
+}
+
+priv fn sha_label(pin: str, version: Option<str>) -> str {
+    let short = if pin.len() > 12 { "${pin[0..pin.floor_char_boundary(11)]}…" } else { pin.clone() }
+    if version is .Some(tag) { return "$tag ($short)" }
+    short
+}
+
+priv fn update_row(path: str, reference: ActionReference, plan: Plan, config: Config) -> Row {
+    let before = match reference.pin_kind {
+        .FullSha | .ShortSha => sha_label(plan.from_ref, plan.from_version),
+        .Tag => plan.from_version.clone() ?? plan.from_ref.clone(),
+        .Branch | .Unpinned => plan.from_ref.clone(),
+    }
+    let after = match config.pin {
+        .Tag => plan.to_comment.clone() ?? plan.to_ref.clone(),
+        .Auto if plan.to_comment.is_none() => plan.to_ref.clone(),
+        .Sha | .Auto => sha_label(plan.to_ref, plan.to_comment),
+    }
+    Row { path: path.clone(), reference: reference.clone(), plan: plan.clone(), from_label: before, to_label: after }
+}
+
+priv fn record_reference(mut scan: Scan, mut workflow: WorkflowReport, reference: ActionReference, move assessment: Assessment, config: Config) {
+    scan.audit.stats.references += 1
+    if is_primary(reference) {
+        scan.audit.stats.primary += 1
+    } else {
+        scan.audit.stats.secondary += 1
+    }
+    scan.audit.stats.issues += assessment.issues.len()
+    for issue in assessment.issues {
+        if issue is .ResolutionFailed { message } {
+            if scan.unresolved == 0 {
+                let line = if reference.line is .Some(n) { ":$n" } else { "" }
+                scan.first_failure = "${workflow.path}$line: ${reference.raw}: $message"
+            }
+            scan.unresolved += 1
+            break
+        }
+    }
+    if assessment.config_blocked { scan.audit.stats.config_blocked += 1 }
+    if assessment.planned is .Some(p) {
+        scan.rows.push(update_row(workflow.path, reference, p, config))
+        scan.audit.stats.planned += 1
+    } else if is_updatable(reference) && assessment.blocked {
+        scan.audit.stats.blocked += 1
+    }
+    let resolved = Resolution {
+        located: Located { workflow_path: workflow.path.clone(), reference: reference.clone() },
+        current: assessment.current, comment_match: assessment.comment_match
+    }
+    workflow.references.push(ReferenceReport { resolved, issues: assessment.issues, planned: assessment.planned })
+}
+
+@derive(std.Json)
+priv struct PinLabel {
+    pub pin: str
+    pub version: Option<str>
+    pub label: str
+}
+
+@derive(std.Json)
+priv struct UpdateSummary {
+    pub workflow: str
+    pub line: Option<u64>
+    pub action: str
+    pub from: PinLabel
+    pub to: PinLabel
+    pub reason: PlanReason
+}
+
+priv fn plan_json(rows: Vec<Row>) -> str {
+    let summaries: Vec<UpdateSummary> = []
+    for row in rows {
+        let p = row.plan
+        summaries.push(UpdateSummary {
+            workflow: row.path.clone(), line: row.reference.line, action: row.reference.raw.clone(),
+            from: PinLabel { pin: p.from_ref.clone(), version: p.from_version.clone(), label: row.from_label.clone() },
+            to: PinLabel { pin: p.to_ref.clone(), version: .Some(p.to_comment.clone() ?? p.to_ref.clone()), label: row.to_label.clone() },
+            reason: p.reason
+        })
+    }
+    std.json.encode(summaries)
+}
+
+priv fn plan_text(scan: Scan, config: Config) -> str {
+    let stats = scan.audit.stats
+    let out = ""
+    if scan.rows.is_empty() {
+        out.push("No updates planned.\nScanned ${stats.workflows} workflow(s), ${stats.references} reference(s).\n")
+    } else {
+        out.push("${stats.planned} planned update(s) across ${stats.workflows} workflow(s)\n\nWorkflow\tAction\tFrom\tTo\n")
+        for row in scan.rows {
+            let name = workflow_label(row.path)
+            out.push("$name\t${row.reference.raw}\t${row.from_label}\t${row.to_label}\n")
+        }
+    }
+    if stats.blocked > 0 { out.push("${stats.blocked} reference(s) blocked by audit rules.\n") }
+    if stats.config_blocked > 0 { out.push("${stats.config_blocked} update(s) blocked by ${update_label(config.update)} level.\n") }
+    out
+}
+
+priv fn issue_label(issue: AuditIssue) -> str {
+    match issue {
+        .MutableBranch => "mutable branch pin",
+        .ShortSha => "short SHA pin",
+        .NotShaPinned => "not pinned to full SHA",
+        .CommentMismatch { comment, expected } => "comment mismatch (got ${std.json.encode(comment)}, expected ${std.json.encode(expected)})",
+        .ReleaseTooYoung { min_age, published_at } => "release too young (min $min_age, published $published_at)",
+        .SkippedBranch => "branch pin skipped by config",
+        .SecondaryReference { reference_kind } => "secondary reference ($reference_kind)",
+        .ResolutionFailed { message } => "resolution failed: $message",
+        .FloatingMajorPin { pin } => "floating major-line tag ($pin)",
+        .ShaProvenanceUnverifiable { sha } => "SHA provenance unverifiable (no full-semver comment for $sha)",
+        .ShaCommentMismatch { comment, expected_sha } => "SHA/comment mismatch (comment ${std.json.encode(comment)} resolves to $expected_sha)",
+        .UpdateBlockedByConfig { current_version, available_version, update_level } => "update blocked by ${update_label(update_level)} level (current $current_version, available $available_version)",
+    }
+}
+
+priv fn audit_text(report: AuditReport) -> str {
+    let stats = report.stats
+    if stats.workflows == 0 { return "No workflow files found under .github/workflows/\n" }
+    let out = "Scanned ${stats.workflows} workflow(s), ${stats.references} reference(s), ${stats.issues} issue(s)\n\n"
+    for workflow in report.workflows {
+        let header = false
+        for row in workflow.references {
+            for issue in row.issues {
+                if !header {
+                    out.push("${workflow.path}\n")
+                    if workflow.name is .Some(name) { out.push("  name: $name\n") }
+                    header = true
+                }
+                let label = issue_label(issue)
+                out.push("  - ${row.resolved.located.reference.raw}: $label\n")
+            }
+        }
+        if header { out.push("\n") }
+    }
+    if stats.issues == 0 { out.push("No issues found.\n") }
+    out
+}

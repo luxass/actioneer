@@ -6,19 +6,32 @@ Use the terminal interface to select updates. For scripts and pipelines, use `--
 
 ## Build
 
-actioneer targets Rust 1.95 or newer.
+This branch replaces the Rust executable with an experimental Blood port. Use
+[Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and
+Clang 16 or newer. The first build needs Git and network access to fetch the
+packages in `package.lock`. For GitHub requests, install curl. Actioneer reads
+`GITHUB_TOKEN` or runs `gh auth token` if the GitHub CLI is available.
 
 ```sh
-cargo build --locked
-cargo test --locked
+blood pkg fetch
+blood build -o actioneer
+./actioneer --help
+./actioneer version
 ```
 
-Run the development build with `cargo run --`:
+Build before testing. The process tests run the executable from temporary directories.
 
 ```sh
-cargo run -- --help
-cargo run -- version
+blood test --engine native
 ```
+
+Tests live next to the code in `src/` and keep their original Rust names.
+For example, run `blood test -k apply_dry_run_does_not_write --engine native`.
+Terminal restoration tests use Linux pseudo-terminals. The default run skips
+the two tests that require a GitHub login or a live connection.
+
+This experiment targets the CLI, not the Rust library API. The release workflows
+still expect Cargo. Do not tag or publish this branch.
 
 ## Usage
 
@@ -124,7 +137,7 @@ just ci
 ```
 
 The default tests use temporary workspaces and a local HTTP server. They require no GitHub credentials.
-Run `cargo test --locked --test fleet` to exercise the scan, CLI preview, apply, and rescan together.
+After building, run `blood test src/scan/fleet_tests.blood src/scan/styles_tests.blood --engine native` to test preview, apply and rescan together.
 
 The living design specifications are in `docs/`. Contributors and coding agents
 should also read `AGENTS.md`, which records the architecture, deferred features,

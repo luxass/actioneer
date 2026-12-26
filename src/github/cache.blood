@@ -1,0 +1,84 @@
+namespace actioneer
+
+priv fn github_cache_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("ACTIONEER_CACHE") is .Some(path) { return .Some(path) }
+    let .Some(base) = std.sys.cache_dir() else { return .None }
+    .Some(std.path.join(base, "actioneer"))
+}
+
+priv fn github_cache_path(config: Config, owner: str, repo: str, relative: str) -> Option<str>
+    needs { std.sys.Env } fails { GithubError } {
+    github_validate_repository(owner, repo)?
+    if config.no_cache { return .None }
+    let .Some(root) = github_cache_dir() else { return .None }
+    .Some(std.path.join(root, "github/$owner/$repo/$relative"))
+}
+
+// Preserve Rust cache names, but distinguish literal %2F from a branch separator.
+priv fn github_cache_ref_name(git_ref: str) -> str {
+    git_ref.replace("%", "%25").replace("/", "%2F")
+}
+
+priv struct CacheRef {
+    dir: str
+    name: str
+}
+
+priv fn github_ref_cache_path(config: Config, owner: str, repo: str, ref: CacheRef) -> Option<str>
+    needs { std.sys.Env } fails { GithubError } {
+    let filename = github_cache_ref_name(ref.name)
+    github_cache_path(config, owner, repo, "refs/${ref.dir}/$filename.json")?
+}
+
+priv fn github_cache_usable(fetched_at: u64, now: u64, offline: bool) -> bool {
+    offline || (fetched_at <= now && now - fetched_at < 3600)
+}
+
+priv fn github_cached_ref_kind(entry: GithubCachedRef) -> RefKind fails { GithubError } {
+    match entry.ref_kind {
+        "tag" => .Tag,
+        "branch" => .Branch,
+        "sha" => .Sha,
+        _ => fail github_invalid_data("cached ref kind does not match the request"),
+    }
+}
+
+priv fn github_ref_kind_display(kind: RefKind) -> str {
+    match kind { .Tag => "tag", .Branch => "branch", .Sha => "sha" }
+}
+
+priv fn github_read_cache<T: std.Json>(path: Option<str>) -> Option<T>
+    needs { std.sys.Fs } fails { GithubError } {
+    let .Some(file) = path else { return .None }
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { .. } => fail GithubError { kind: .CacheRead, message: "cache read error: $file" },
+        std.Malformed { .. } => fail GithubError { message: "invalid cache encoding: $file" },
+    }
+    let value = std.json.decode<T>(text) catch {
+        std.json.Bad { .. } => fail GithubError { message: "JSON error: invalid cache entry: $file" },
+    }
+    .Some(move value)
+}
+
+priv fn github_write_cache<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { GithubError } {
+    let parent = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        file.write_all(std.json.encode(value)) catch {
+            e => {
+                std.sys.AtomicFile.abort(move file)
+                fail e
+            },
+        }
+        std.sys.AtomicFile.commit(move file)?
+    } catch {
+        std.sys.IoError { .. } => fail GithubError { kind: .CacheWrite, message: "cache write error: $path" },
+    }
+}
+
+priv fn github_now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1000000000 }
+}

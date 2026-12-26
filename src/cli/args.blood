@@ -1,0 +1,103 @@
+namespace actioneer
+
+priv fn cli_flag_key(flag: str) -> str {
+    match flag {
+        "--skip-branches" => "skip_branches",
+        "--no-cache" => "no_cache",
+        "--dry-run" => "dry_run",
+        "--offline" => "offline",
+        "--apply" => "apply",
+        "--pin" => "pin",
+        "--mode" => "mode",
+        "--update" => "update",
+        "--min-release-age" => "min-release-age",
+        _ => "",
+    }
+}
+
+priv fn cli_flag_value(args: Vec<str>, mut index: u64, key: str, flag: str) -> Result<toml.Value, str> {
+    let arg = args[index]
+    let boolean = cli_boolean_key(key)
+    let value = if arg.len() > flag.len() {
+        arg[flag.len() + 1..arg.len()].clone()
+    } else {
+        let next = index + 1
+        // Explicit boolean values require '='. Even 'false' can be a path.
+        if boolean { return .Ok(.Bool(true)) }
+        if next == args.len() || args[next].starts_with("-") { return .Err("missing value for $flag") }
+        index = next
+        args[next].clone()
+    }
+    if boolean {
+        if value != "true" && value != "false" { return .Err("expected true or false for $flag, got '$value'") }
+        return .Ok(.Bool(value == "true"))
+    }
+    .Ok(.Str(value))
+}
+
+priv struct CliArgs {
+    priv command: str
+    priv paths: Vec<str>
+    priv overrides: Vec<toml.Entry>
+    priv bypass_config: bool = false
+}
+
+priv fn cli_parse_args(args: Vec<str>) -> Result<CliArgs, str> {
+    let command = ""
+    let paths: Vec<str> = []
+    let overrides: Vec<toml.Entry> = []
+    let seen: Set<str> = Set.new()
+    let positional = false
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        if !positional && arg == "--" {
+            positional = true
+        } else if !positional && (arg == "-h" || arg == "--help" || arg == "-V" || arg == "--version") {
+            let action = if arg == "-h" || arg == "--help" { "help" } else { "version" }
+            return .Ok(CliArgs { command: action, overrides: [], paths: [], bypass_config: true })
+        } else if !positional && arg.starts_with("-") && arg != "-" {
+            let end = arg.find("=") ?? arg.len()
+            let flag = arg[0..end]
+            let key = cli_flag_key(flag)
+            if key.is_empty() { return .Err("unexpected argument '$flag'") }
+            if !seen.insert(key.clone()) { return .Err("argument '$flag' cannot be used multiple times") }
+            let value = cli_flag_value(args, mut index, key, flag)?
+            overrides.push(toml.Entry { key: key, value: value })
+        } else if !positional && command.is_empty() && (arg == "audit" || arg == "update" || arg == "version" || arg == "help") {
+            if !paths.is_empty() { return .Err("put workflow paths after the subcommand") }
+            command = arg.clone()
+        } else if command == "version" {
+            return .Err("unexpected argument '$arg' for version")
+        } else {
+            paths.push(arg.clone())
+        }
+        index += 1
+    }
+    .Ok(CliArgs { command: command, paths: paths, overrides: overrides })
+}
+
+priv fn cli_apply_overrides(mut config: Config, overrides: Vec<toml.Entry>) -> Result<(), str> {
+    for entry in overrides { cli_setting(mut config, entry)? }
+    .Ok(())
+}
+
+priv fn cli_validate_config(config: Config) -> Result<(), str> {
+    if config.offline && config.no_cache {
+        return .Err("conflicting options: offline and no_cache are mutually exclusive: offline mode relies on the cache, but no_cache disables it entirely")
+    }
+    .Ok(())
+}
+
+/// Flags override .github/actioneer.toml after command and path validation.
+priv fn configure_cli(args: CliArgs) -> Result<Invocation, str> needs { std.sys.Fs } {
+    let CliArgs { command, paths, overrides, bypass_config } = args.clone()
+    if command.is_empty() { command = "update" }
+    if command == "help" || bypass_config {
+        return .Ok(Invocation { command: command, config: Config {}, paths: paths })
+    }
+    let config = cli_load_config("")?
+    cli_apply_overrides(mut config, overrides)?
+    cli_validate_config(config)?
+    .Ok(Invocation { command: command, config: config, paths: paths })
+}

@@ -1,0 +1,170 @@
+namespace actioneer
+
+priv const TUI_ACCENT: terminal.Color = terminal.rgb(110, 185, 215)
+priv const TUI_MUTED: terminal.Color = terminal.rgb(115, 120, 132)
+priv const TUI_INFO: terminal.Color = terminal.rgb(205, 210, 218)
+priv const TUI_WARN: terminal.Color = terminal.rgb(220, 175, 105)
+priv const TUI_WORKFLOW: terminal.Color = terminal.rgb(120, 195, 205)
+priv const TUI_FROM: terminal.Color = terminal.rgb(130, 135, 148)
+priv const TUI_TO: terminal.Color = terminal.rgb(125, 195, 145)
+
+@derive(Copy)
+priv struct TuiBody {
+    priv x: u64
+    priv y: u64
+    priv width: u64
+    priv height: u64
+}
+
+priv fn tui_body(grid: terminal.Grid) -> Option<TuiBody> {
+    if grid.cols < 32 || grid.rows < 7 { return .None }
+    let x: u64 = if grid.cols >= 64 && grid.rows >= 16 { 3 } else { 0 }
+    let y = x + 1
+    .Some(TuiBody { x, y, width: grid.cols - 2 * x, height: grid.rows - 2 * y })
+}
+
+priv fn tui_draw_spinner(mut grid: terminal.Grid, body: TuiBody, tick: u64) {
+    let _ = terminal.put_str(mut grid, body.x, body.y, tui_spinner_frame(tick), terminal.style_fg(TUI_ACCENT))
+}
+
+priv fn tui_bold(color: terminal.Color) -> terminal.Style {
+    terminal.style_full(color, .Default, terminal.ATTR_BOLD)
+}
+
+priv fn tui_header(mut grid: terminal.Grid, inset: u64, list: TuiList, total: u64) {
+    let width = grid.cols - 2 * inset
+    let muted = terminal.style_fg(TUI_MUTED)
+    let _ = terminal.put_str(mut grid, inset, inset, "actioneer", tui_bold(terminal.rgb(175, 155, 225)))
+    if width >= 44 {
+        let _ = terminal.put_str(mut grid, inset + 9, inset, " / ", muted)
+        let _ = terminal.put_str(mut grid, inset + 12, inset, "update", tui_bold(TUI_ACCENT))
+    }
+    if width >= 60 { let _ = terminal.put_str(mut grid, inset + 18, inset, "  v0.2.0", muted) }
+    if total > 0 {
+        let count = "${list.selected.len()}/$total selected"
+        let room = std.num.min(count.len(), width - 10)
+        let _ = terminal.put_str_fit(mut grid, inset + width - room, inset, room, count, terminal.style_fg(TUI_TO), .Middle)
+    }
+}
+
+priv fn tui_hint(mut grid: terminal.Grid, x: u64, y: u64, key: str, action: str) -> u64 {
+    let next = terminal.put_str(mut grid, x, y, key, tui_bold(terminal.rgb(155, 195, 245)))
+    terminal.put_str(mut grid, next, y, action, terminal.style_fg(TUI_MUTED))
+}
+
+priv fn tui_footer(mut grid: terminal.Grid, inset: u64, list: TuiList) {
+    let x = inset
+    let y = grid.rows - 1 - inset
+    let width = grid.cols - 2 * inset
+    if list.lines.is_empty() {
+        x = tui_hint(mut grid, x, y, "Esc", " quit  ")
+        x = tui_hint(mut grid, x, y, "Ctrl-C", " quit  ")
+    } else {
+        if width >= 62 {
+            x = tui_hint(mut grid, x, y, "↑↓/jk", " move  ")
+            if width >= 84 {
+                x = tui_hint(mut grid, x, y, "PgUp/PgDn", "  ")
+                x = tui_hint(mut grid, x, y, "Home/End", "  ")
+            }
+            x = tui_hint(mut grid, x, y, "Space", " toggle  ")
+        } else {
+            x = tui_hint(mut grid, x, y, "↑↓", "  ")
+            x = tui_hint(mut grid, x, y, "Space", "  ")
+        }
+        let enter = match list.lines[list.focus] {
+            .Header { first, .. } if list.collapsed.contains(first) => " open  ",
+            .Header { .. } => " fold  ",
+            _ => " apply  ",
+        }
+        x = tui_hint(mut grid, x, y, "Enter", enter)
+        if width >= 46 {
+            x = tui_hint(mut grid, x, y, "a", " all  ")
+            x = tui_hint(mut grid, x, y, "n", " none  ")
+        }
+    }
+    let _ = tui_hint(mut grid, x, y, "q", " quit")
+}
+
+priv fn tui_status_line(mut grid: terminal.Grid, mut body: TuiBody, text: str, color: terminal.Color) {
+    let _ = terminal.put_str_clipped(mut grid, body.x, body.y, body.width, text, terminal.style_fg(color))
+    body.y += 1
+    body.height -= 1
+}
+
+priv fn tui_status(mut grid: terminal.Grid, mut body: TuiBody, scan: Scan, level: UpdateLevel) {
+    let stats = scan.audit.stats
+    if scan.rows.is_empty() {
+        tui_status_line(mut grid, mut body, "No updates planned.", TUI_INFO)
+        tui_status_line(mut grid, mut body, "Workflows: ${stats.workflows}  References: ${stats.references}", TUI_MUTED)
+    }
+    // These counts can overlap. Don't infer unresolved references from audit blockers.
+    let warnings: Vec<str> = []
+    if stats.blocked > 0 { warnings.push("${stats.blocked} blocked by audit rules") }
+    if stats.config_blocked > 0 { warnings.push("${stats.config_blocked} blocked by ${update_label(level)} level") }
+    if scan.unresolved > 0 { warnings.push("${scan.unresolved} unresolved") }
+    if warnings.is_empty() { return }
+    let combined = std.text.join(warnings, "  ")
+    if combined.len() <= body.width {
+        tui_status_line(mut grid, mut body, combined, TUI_WARN)
+    } else {
+        for warning in warnings { tui_status_line(mut grid, mut body, warning, TUI_WARN) }
+    }
+}
+
+priv fn tui_scan_error(mut grid: terminal.Grid, body: TuiBody, message: str) {
+    let error = terminal.style_fg(terminal.rgb(225, 125, 125))
+    let start = terminal.put_str(mut grid, body.x, body.y, "Scan failed: ", error)
+    let text = terminal.sanitize_visible(message)
+    let at: u64 = 0
+    for y in body.y..body.y + body.height {
+        if at == text.len() { break }
+        let x = if y == body.y { start } else { body.x }
+        let width = body.x + body.width - x
+        let room = width
+        let first = at
+        while at < text.len() {
+            let cluster = std.text.cluster_at(text, at)
+            if cluster.width > room { break }
+            room -= cluster.width
+            at = cluster.end
+        }
+        let _ = terminal.put_str_range(mut grid, x, y, width, text, first, at, terminal.style_fg(TUI_INFO))
+    }
+}
+
+priv fn tui_draw(mut grid: terminal.Grid, mut app: TuiApp) {
+    terminal.clear(mut grid)
+    let w = grid.cols
+    let h = grid.rows
+    let .Some(body) = tui_body(grid) else {
+        tui_set_viewport(mut app.list, 0)
+        let message = if app.phase is .Failed { .. } { "Scan failed. q quit" } else { "Resize 32×7  q quit" }
+        let _ = terminal.put_str_clipped(mut grid, 0, 0, w, message, terminal.style_fg(TUI_WARN))
+        return
+    }
+    let inset: u64 = if body.x > 0 { 1 } else { 0 }
+    if inset == 1 {
+        let border = terminal.style_fg(terminal.rgb(65, 70, 82))
+        terminal.draw_box(mut grid, terminal.rect(0, 0, w, 3), .Rounded, border)
+        terminal.draw_box(mut grid, terminal.rect(2, 3, w - 4, h - 6), .Rounded, border)
+        terminal.draw_box(mut grid, terminal.rect(0, h - 3, w, 3), .Rounded, border)
+        let _ = terminal.put_str(mut grid, 3, 3, " planned changes ", tui_bold(terminal.rgb(235, 238, 242)))
+    }
+    let total: u64 = 0
+    match app.phase {
+        .Scanning => {
+            tui_draw_spinner(mut grid, body, app.tick)
+            let _ = terminal.put_str(mut grid, body.x + 1, body.y, "  scanning workflows", terminal.style_fg(TUI_INFO))
+            let _ = terminal.put_str(mut grid, body.x, body.y + 1, "Resolving action versions...", terminal.style_fg(TUI_MUTED))
+        },
+        .Failed(message) => tui_scan_error(mut grid, body, message),
+        .Ready(scan) => {
+            total = scan.rows.len()
+            tui_status(mut grid, mut body, scan, app.level)
+            if app.list.prompt { tui_status_line(mut grid, mut body, "Select at least one update.", TUI_INFO) }
+            if total > 0 { tui_table(mut grid, mut app.list, scan.rows, body) }
+        },
+    }
+    tui_header(mut grid, inset, app.list, total)
+    tui_footer(mut grid, inset, app.list)
+}

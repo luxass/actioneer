@@ -102,6 +102,18 @@ pub enum DurationUnit {
     Minutes,
 }
 
+impl RelativeDuration {
+    pub(crate) fn duration(self) -> time::Duration {
+        let seconds = match self.unit {
+            DurationUnit::Days => 86_400,
+            DurationUnit::Hours => 3_600,
+            DurationUnit::Minutes => 60,
+        };
+        let total = self.amount.saturating_mul(seconds);
+        time::Duration::seconds(i64::try_from(total).unwrap_or(i64::MAX))
+    }
+}
+
 impl fmt::Display for RelativeDuration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let suffix = match self.unit {

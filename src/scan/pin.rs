@@ -4,7 +4,6 @@ use semver::Version;
 
 use crate::config::{ActioneerConfig, PinMode};
 use crate::engine::{ActionReference, PinKind};
-use crate::github::Release;
 
 use super::types::PlannedChange;
 
@@ -26,7 +25,9 @@ pub enum VersionBaseline {
 }
 
 pub fn classify_tag(git_ref: &str) -> TagShape {
-    let without_v = git_ref.strip_prefix('v').unwrap_or(git_ref);
+    let Some(without_v) = git_ref.strip_prefix('v') else {
+        return TagShape::NotVersion;
+    };
 
     if !without_v.is_empty()
         && without_v.chars().all(|c| c.is_ascii_digit())
@@ -48,18 +49,11 @@ pub fn classify_tag(git_ref: &str) -> TagShape {
     TagShape::NotVersion
 }
 
-pub fn parse_semver_tag(tag: &str) -> Option<Version> {
-    match classify_tag(tag) {
-        TagShape::FullSemver(v) => Some(v),
-        _ => None,
-    }
-}
-
 /// Version label as written on the `uses:` line (tag or SHA comment).
-pub fn written_version_tag(reference: &ActionReference) -> Option<String> {
+pub fn written_version_tag(reference: &ActionReference) -> Option<&str> {
     match reference.pin_kind {
-        PinKind::Tag => reference.git_ref.clone(),
-        PinKind::FullSha | PinKind::ShortSha => reference.line_comment.clone(),
+        PinKind::Tag => reference.git_ref.as_deref(),
+        PinKind::FullSha | PinKind::ShortSha => reference.line_comment.as_deref(),
         _ => None,
     }
 }
@@ -69,7 +63,7 @@ pub fn version_baseline(reference: &ActionReference) -> VersionBaseline {
     let Some(written) = written_version_tag(reference) else {
         return VersionBaseline::Unknown;
     };
-    match classify_tag(&written) {
+    match classify_tag(written) {
         TagShape::FullSemver(v) => VersionBaseline::Exact(v),
         TagShape::MajorOnly(major) => VersionBaseline::MajorOnly(major),
         _ => VersionBaseline::Unknown,
@@ -97,17 +91,6 @@ pub fn would_change(
 ) -> bool {
     reference.git_ref.as_deref() != Some(&planned.to_ref)
         || reference.line_comment.as_deref() != target_comment(config.pin, planned, reference)
-}
-
-/// Pick the newest semver release on a major line (tag names only).
-pub fn latest_on_major(releases: &[Release], major: u64) -> Option<&Release> {
-    releases
-        .iter()
-        .filter(|r| !r.prerelease)
-        .filter_map(|r| parse_semver_tag(&r.tag_name).map(|v| (v, r)))
-        .filter(|(v, _)| v.major == major)
-        .max_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, r)| r)
 }
 
 #[cfg(test)]

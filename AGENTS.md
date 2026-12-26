@@ -22,6 +22,8 @@ src/
 ├── github/          GitHubClient: resolve_ref, list_releases; disk cache
 ├── scan/            Shared pipeline for audit + update (scan once, render many)
 │   ├── mod.rs       scan_workspace orchestration
+│   ├── repository.rs Per-scan ref and release lookups, including failures
+│   ├── releases.rs  Stable release selection and age filtering
 │   ├── types.rs     ScanReport, ReferenceReport, AuditIssue, PlannedChange
 │   ├── audit.rs     Pure audit rules
 │   ├── plan.rs      Update planner (releases + semver + config)
@@ -65,14 +67,13 @@ Config file: `.github/actioneer.toml` (optional; defaults apply). CLI flags over
 - Workflow discovery + engine parse (actions, reusable workflows, docker, local)
 - GitHub ref resolution and release listing with a one-hour online cache and offline reuse
 - Audit: mutable branch, short SHA, not SHA-pinned, comment mismatch, min-release-age, secondary refs, resolution failures
-- Update planner: semver bump (major/minor/patch), skip-branches, pin sha/tag
+- Update planner: actions and remote job-level reusable workflows, semver levels, skip-branches, pin sha/tag
 - Apply with on-disk line verification; CLI and TUI paths
 - TUI: background scan, selection, apply-on-Enter, exit with colored summary
 - Offline / no-cache modes
 
 ### Deferred (do not implement without spec update)
 
-- Reusable-workflow updates (audit only today)
 - Composite `action.yml` parsing
 - Async parallel GitHub fetches
 - `cache clear` command
@@ -105,7 +106,7 @@ just doc-check / just test / just lint / just check
 
 CI (`.github/workflows/ci.yaml`): build + test on ubuntu/macos/windows. Rust edition 2024, MSRV 1.95.
 
-Live GitHub tests are `#[ignore]`; default suite uses `testdata/github/` fixtures.
+Live GitHub tests use `#[ignore]`. Use `tests/support/github.rs` for local HTTP responses and `tests/fleet.rs` for end-to-end CLI tests.
 
 ## TUI UX decisions (do not regress)
 
@@ -131,5 +132,6 @@ Live GitHub tests are `#[ignore]`; default suite uses `testdata/github/` fixture
 
 ## Pitfalls
 
-- Same `uses:` value repeated in a file can confuse line-number assignment (documented in `docs/engine.md`).
+- Match `uses:` by source position, not text. Leave ambiguous values unlocated. See `docs/engine.md` under Line tracking.
+- If a scan has unresolved references, return a failure for automated updates. Never write a partial plan with `--apply`.
 - `serde_yaml 0.9` is deprecated upstream but still used; migration path noted in engine spec.

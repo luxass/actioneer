@@ -671,8 +671,17 @@ fn is_updatable_action_true() {
 }
 
 #[test]
-fn is_updatable_reusable_workflow_false() {
-    assert!(!ReferenceKind::ReusableWorkflow.is_updatable());
+fn is_updatable_reusable_workflow_depends_on_location() {
+    assert!(ReferenceKind::ReusableWorkflow.is_updatable());
+    let document = parse_workflow(concat!(
+        "jobs:\n  a:\n    uses: ./.github/workflows/test.yml\n",
+        "  b:\n    uses: org/lib/.github/workflows/test.yaml@v1\n",
+        "  c:\n    steps:\n      - uses: org/lib/.github/workflows/test.yaml@v1\n",
+    ))
+    .unwrap();
+    assert!(!document.references[0].is_updatable());
+    assert!(document.references[1].is_updatable());
+    assert!(!document.references[2].is_updatable());
 }
 
 #[test]

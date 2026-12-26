@@ -1,21 +1,18 @@
 //! Audit rules applied to resolved references.
 
-use semver::Version;
-
 use crate::config::{ActioneerConfig, PinMode, RelativeDuration, UpdateLevel};
 use crate::engine::{AuditTier, CommentMatch, PinKind, ReferenceKind};
-use crate::github::{Release, ResolvedRef};
+use crate::github::ResolvedRef;
 
 use super::CommentTagResolution;
-use super::pin::{
-    TagShape, VersionBaseline, classify_tag, latest_on_major, parse_semver_tag, version_baseline,
-};
+use super::pin::{TagShape, VersionBaseline, classify_tag, version_baseline};
+use super::releases::ReleaseCatalog;
 use super::types::{AuditIssue, ResolvedReference};
 
 /// Evaluate audit rules for one reference.
 pub(super) fn evaluate(
     resolved: &ResolvedReference,
-    releases: &[Release],
+    releases: &ReleaseCatalog,
     config: &ActioneerConfig,
     comment_tag_resolution: &CommentTagResolution,
 ) -> Vec<AuditIssue> {
@@ -73,7 +70,7 @@ pub(super) fn evaluate(
         issues.push(too_young);
     }
 
-    if reference.kind.is_updatable() {
+    if reference.is_updatable() {
         check_update_blocked_by_config(resolved, releases, config, &mut issues);
     }
 
@@ -92,30 +89,21 @@ fn check_sha_provenance(
         return;
     }
 
-    match comment_tag_resolution {
-        CommentTagResolution::Failed { tag, reason } => {
-            issues.push(AuditIssue::ResolutionFailed {
-                message: format!("failed to resolve SHA provenance comment tag {tag:?}: {reason}"),
-            });
-            return;
-        }
-        CommentTagResolution::Resolved { .. } | CommentTagResolution::NotApplicable => {}
-    }
-
     let current_sha = &resolved.current.sha;
-    if current_sha.is_empty() {
-        return;
-    }
-
     match comment_tag_resolution {
-        CommentTagResolution::Resolved { tag, sha } if sha != current_sha => {
+        CommentTagResolution::Failed { message } => {
+            issues.push(AuditIssue::ResolutionFailed {
+                message: format!("failed to resolve SHA provenance comment {message}"),
+            });
+        }
+        _ if current_sha.is_empty() => {}
+        CommentTagResolution::Resolved { tag, sha } if !sha.eq_ignore_ascii_case(current_sha) => {
             issues.push(AuditIssue::ShaCommentMismatch {
                 comment: tag.clone(),
                 expected_sha: sha.clone(),
             });
         }
         CommentTagResolution::Resolved { .. } => {}
-        CommentTagResolution::Failed { .. } => unreachable!("handled before current SHA check"),
         CommentTagResolution::NotApplicable => {
             issues.push(AuditIssue::ShaProvenanceUnverifiable {
                 sha: current_sha.clone(),
@@ -139,77 +127,23 @@ fn check_comment_semantics(resolved: &ResolvedReference, issues: &mut Vec<AuditI
 
 fn check_update_blocked_by_config(
     resolved: &ResolvedReference,
-    releases: &[Release],
+    releases: &ReleaseCatalog,
     config: &ActioneerConfig,
     issues: &mut Vec<AuditIssue>,
 ) {
-    let reference = &resolved.located.reference;
-    if reference.pin_kind == PinKind::Branch && config.skip_branches {
-        return;
-    }
-
-    let current_ver = match version_baseline(reference) {
-        VersionBaseline::Exact(v) => v,
-        _ => return,
-    };
-
-    let Some(latest) = latest_on_major(releases, current_ver.major) else {
+    let VersionBaseline::Exact(current) = version_baseline(&resolved.located.reference) else {
         return;
     };
-    let Some(latest_ver) = parse_semver_tag(&latest.tag_name) else {
-        return;
-    };
-
-    if latest_ver <= current_ver {
-        return;
-    }
-
-    let allowed = select_release_for_level(releases, &current_ver, config.update);
-    if allowed
-        .as_ref()
-        .is_none_or(|r| parse_semver_tag(&r.tag_name).is_some_and(|v| v <= current_ver))
+    if config.update != UpdateLevel::Major
+        && releases.newer(&current, config.update).is_none()
+        && let Some(latest) = releases.newer(&current, UpdateLevel::Major)
     {
         issues.push(AuditIssue::UpdateBlockedByConfig {
-            current_version: format_version_tag(&current_ver),
-            available_version: latest.tag_name.clone(),
+            current_version: format!("v{current}"),
+            available_version: latest.to_owned(),
             update_level: config.update.to_string(),
         });
     }
-}
-
-fn select_release_for_level(
-    releases: &[Release],
-    current: &Version,
-    level: UpdateLevel,
-) -> Option<Release> {
-    let mut candidates: Vec<&Release> = releases
-        .iter()
-        .filter(|r| !r.prerelease)
-        .filter(|r| parse_semver_tag(&r.tag_name).is_some_and(|v| is_candidate(current, &v, level)))
-        .collect();
-
-    candidates.sort_by(|a, b| {
-        let va = parse_semver_tag(&a.tag_name).unwrap();
-        let vb = parse_semver_tag(&b.tag_name).unwrap();
-        vb.cmp(&va)
-    });
-
-    candidates.first().map(|r| (*r).clone())
-}
-
-fn is_candidate(current: &Version, candidate: &Version, level: UpdateLevel) -> bool {
-    if candidate <= current {
-        return false;
-    }
-    match level {
-        UpdateLevel::Patch => candidate.major == current.major && candidate.minor == current.minor,
-        UpdateLevel::Minor => candidate.major == current.major,
-        UpdateLevel::Major => true,
-    }
-}
-
-fn format_version_tag(version: &Version) -> String {
-    format!("v{version}")
 }
 
 fn check_release_age(current: &ResolvedRef, min_age: RelativeDuration) -> Option<AuditIssue> {
@@ -218,7 +152,7 @@ fn check_release_age(current: &ResolvedRef, min_age: RelativeDuration) -> Option
         time::OffsetDateTime::parse(published_at, &time::format_description::well_known::Rfc3339)
             .ok()?;
     let now = time::OffsetDateTime::now_utc();
-    let min_duration = relative_duration_to_time(min_age);
+    let min_duration = min_age.duration();
     let age = now - published;
     if age < min_duration {
         return Some(AuditIssue::ReleaseTooYoung {
@@ -227,15 +161,6 @@ fn check_release_age(current: &ResolvedRef, min_age: RelativeDuration) -> Option
         });
     }
     None
-}
-
-fn relative_duration_to_time(d: RelativeDuration) -> time::Duration {
-    use crate::config::DurationUnit;
-    match d.unit {
-        DurationUnit::Days => time::Duration::days(d.amount as i64),
-        DurationUnit::Hours => time::Duration::hours(d.amount as i64),
-        DurationUnit::Minutes => time::Duration::minutes(d.amount as i64),
-    }
 }
 
 pub fn blocks_update(issues: &[AuditIssue]) -> bool {
@@ -260,19 +185,22 @@ mod tests {
 
     use super::*;
 
-    fn releases() -> Vec<Release> {
-        vec![
-            Release {
-                tag_name: "v4.1.0".into(),
-                published_at: "2020-06-01T00:00:00Z".into(),
-                prerelease: false,
-            },
-            Release {
-                tag_name: "v4.2.0".into(),
-                published_at: "2021-06-01T00:00:00Z".into(),
-                prerelease: false,
-            },
-        ]
+    fn releases() -> ReleaseCatalog {
+        ReleaseCatalog::new(
+            vec![
+                Release {
+                    tag_name: "v4.1.0".into(),
+                    published_at: "2020-06-01T00:00:00Z".into(),
+                    prerelease: false,
+                },
+                Release {
+                    tag_name: "v4.2.0".into(),
+                    published_at: "2021-06-01T00:00:00Z".into(),
+                    prerelease: false,
+                },
+            ],
+            None,
+        )
     }
 
     fn action_ref(
@@ -314,7 +242,7 @@ mod tests {
         let resolved = action_ref(PinKind::Branch, "main", None, ReferenceKind::Action);
         let issues = evaluate(
             &resolved,
-            &[],
+            &ReleaseCatalog::default(),
             &ActioneerConfig::default(),
             &CommentTagResolution::NotApplicable,
         );
@@ -330,7 +258,7 @@ mod tests {
         let resolved = action_ref(PinKind::Tag, "v4", None, ReferenceKind::Action);
         let issues = evaluate(
             &resolved,
-            &[],
+            &ReleaseCatalog::default(),
             &ActioneerConfig::default(),
             &CommentTagResolution::NotApplicable,
         );
@@ -444,7 +372,7 @@ mod tests {
         };
         let issues = evaluate(
             &resolved,
-            &[],
+            &ReleaseCatalog::default(),
             &config,
             &CommentTagResolution::NotApplicable,
         );

@@ -88,14 +88,15 @@ Tier assignment per `ReferenceKind`:
 | `ReferenceKind` | `AuditTier` | `is_updatable()` | Notes |
 |-----------------|-------------|-----------------|-------|
 | `Action` | `Primary` | `true` | Full pin checks and SHA update |
-| `ReusableWorkflow` | `Primary` | `false` | Remote reusable workflow ref checks; update deferred |
+| `ReusableWorkflow` | `Primary` | `true` | Only remote job-level calls can receive updates |
 | `Docker` | `Secondary` | `false` | Tag/digest warnings only |
 | `LocalAction` | `Secondary` | `false` | Inventory only |
 
 The kind-level tier for `ReusableWorkflow` describes remote calls. Local reusable workflow calls
 retain that parsed kind, but the scan layer identifies them with
 `ActionReference::is_local_reusable_workflow`, inventories them as secondary references, and does
-not apply GitHub resolution or SHA-pin requirements.
+not apply GitHub resolution or SHA-pin requirements. Use `ActionReference::is_updatable()`
+to exclude local calls and reusable workflow paths in steps.
 
 ### `PinKind`
 
@@ -154,7 +155,7 @@ sub-paths do not follow that naming convention.
 
 Local reusable workflow calls have no owner, repository, or required ref. They remain in the
 parsed reference inventory but are not candidates for remote GitHub resolution. Remote reusable
-workflow calls include owner, repository, and ref components and remain primary audit targets.
+workflow calls include the owner, repository, and ref. The scanner can update these calls at the job level.
 
 ### Job-level `uses:` (reusable workflows)
 
@@ -312,7 +313,7 @@ engine. Tier table:
 | `ReferenceKind` | Audit tier | Update |
 |-----------------|-----------|--------|
 | `Action` | Primary — full pin checks | Yes |
-| `ReusableWorkflow` | Primary — ref checks | Deferred |
+| `ReusableWorkflow` | Primary for remote calls, secondary for local calls | Remote job-level calls only |
 | `Docker` | Secondary — tag/digest warnings | No |
 | `LocalAction` | Secondary — inventory only | No |
 

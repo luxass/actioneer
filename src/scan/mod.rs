@@ -5,6 +5,8 @@ mod audit;
 mod display;
 mod pin;
 mod plan;
+mod releases;
+mod repository;
 mod types;
 
 use std::collections::HashMap;
@@ -13,10 +15,13 @@ use std::{fmt, io};
 
 use crate::config::ActioneerConfig;
 use crate::discovery::{self, DiscoveryError};
-use crate::engine::{ParseError, PinKind, comment_matches_ref, parse_workflow};
-use crate::github::{GitHubClient, GitHubError, Release, ResolvedRef};
+use crate::engine::{
+    ActionReference, AuditTier, ParseError, PinKind, comment_matches_ref, parse_workflow,
+};
+use crate::github::{GitHubClient, GitHubError, RefKind, ResolvedRef};
 
 use pin::{TagShape, classify_tag};
+use repository::Repository;
 
 pub use types::{
     AppliedChange, ApplyFailure, ApplyReport, ApplyTarget, AuditIssue, LocatedReference,
@@ -49,7 +54,7 @@ pub enum ScanError {
 pub(super) enum CommentTagResolution {
     NotApplicable,
     Resolved { tag: String, sha: String },
-    Failed { tag: String, reason: &'static str },
+    Failed { message: String },
 }
 
 impl fmt::Display for ScanError {
@@ -105,10 +110,9 @@ impl From<GitHubError> for ScanError {
 ///
 /// # Errors
 ///
-/// Discovery, file reads, parsing, release-list requests, and GitHub requests
-/// required to construct a plan abort the scan. A failure to resolve the current
-/// written ref or a semver provenance comment is instead represented by
-/// [`AuditIssue::ResolutionFailed`].
+/// Discovery, file reads, parsing, and GitHub rate limits abort the scan.
+/// Other lookup failures become [`AuditIssue::ResolutionFailed`] on the
+/// affected references. Independent repositories can still be inspected.
 ///
 /// # Side effects
 ///
@@ -125,277 +129,193 @@ pub fn scan_workspace(
     let mut workflows = Vec::new();
     let mut stats = ScanStats::default();
 
-    let mut resolve_cache: HashMap<(String, String, String), ResolvedRef> = HashMap::new();
-    let mut releases_cache: HashMap<(String, String), Vec<Release>> = HashMap::new();
-    let mut sha_version_cache: HashMap<(String, String), HashMap<String, Option<semver::Version>>> =
-        HashMap::new();
-
+    let mut repositories = HashMap::new();
     for path in paths {
-        let file_path = root.join(&path);
-        let content = std::fs::read_to_string(&file_path)?;
+        let content = std::fs::read_to_string(root.join(&path))?;
         let document = parse_workflow(&content).map_err(|error| ScanError::Parse {
             path: path.clone(),
             error,
         })?;
-
-        let mut references = Vec::new();
-
+        let mut references = Vec::with_capacity(document.references.len());
         for reference in document.references {
-            stats.references += 1;
-            if reference.kind.audit_tier() == crate::engine::AuditTier::Primary
-                && !reference.is_local_reusable_workflow()
-            {
-                stats.primary += 1;
-            } else {
-                stats.secondary += 1;
-            }
-
             let located = LocatedReference {
                 workflow_path: path.clone(),
-                reference: reference.clone(),
+                reference,
             };
-
-            let releases = if reference.kind.audit_tier() == crate::engine::AuditTier::Primary
-                && !reference.is_local_reusable_workflow()
-            {
-                if let (Some(owner), Some(repo)) = (&reference.owner, &reference.repo) {
-                    fetch_releases(client, owner, repo, &mut releases_cache)?
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-
-            let (mut resolved, resolution_failed) =
-                resolve_reference(&located, client, &mut resolve_cache)?;
-
-            enrich_published_at(&mut resolved, &releases);
-
-            let comment_tag_resolution =
-                if let (Some(owner), Some(repo)) = (&reference.owner, &reference.repo) {
-                    resolve_comment_tag_sha(&reference, client, owner, repo, &mut resolve_cache)
-                } else {
-                    CommentTagResolution::NotApplicable
-                };
-
-            let mut issues = audit::evaluate(&resolved, &releases, config, &comment_tag_resolution);
-
-            if resolution_failed {
-                issues.push(AuditIssue::ResolutionFailed {
-                    message: "failed to resolve reference on GitHub".into(),
-                });
-            }
-            stats.issues += issues.len();
-            stats.config_blocked += issues
-                .iter()
-                .filter(|i| matches!(i, AuditIssue::UpdateBlockedByConfig { .. }))
-                .count();
-
-            let planned = if !reference.is_local_reusable_workflow()
-                && let (Some(owner), Some(repo)) = (&reference.owner, &reference.repo)
-            {
-                let repo_sha_cache = sha_version_cache
-                    .entry((owner.clone(), repo.clone()))
-                    .or_default();
-                let mut plan_ctx = plan::PlanContext {
-                    client,
-                    owner,
-                    repo,
-                    resolve_cache: &mut resolve_cache,
-                    sha_version_cache: repo_sha_cache,
-                };
-                plan::propose(&resolved, &releases, config, &mut plan_ctx, &issues)?
-            } else {
-                None
-            };
-
-            if planned.is_some() {
-                stats.planned += 1;
-            } else if reference.kind.is_updatable()
-                && !issues.is_empty()
-                && audit::blocks_update(&issues)
-            {
-                stats.blocked += 1;
-            }
-
-            references.push(ReferenceReport {
-                resolved,
-                issues,
-                planned,
-            });
+            let row = scan_reference(located, config, client, &mut repositories)?;
+            stats.record(&row);
+            references.push(row);
         }
-
-        stats.workflows += 1;
         workflows.push(WorkflowReport {
             path,
             name: document.name,
             references,
         });
     }
-
+    stats.workflows = workflows.len();
     Ok(ScanReport { workflows, stats })
 }
 
-fn enrich_published_at(resolved: &mut ResolvedReference, releases: &[Release]) {
-    if resolved.current.published_at.is_some() {
-        return;
-    }
-    let Some(git_ref) = resolved.located.reference.git_ref.as_deref() else {
-        return;
-    };
-    resolved.current.published_at = releases
-        .iter()
-        .find(|r| r.tag_name == git_ref)
-        .map(|r| r.published_at.clone());
+fn is_primary(reference: &ActionReference) -> bool {
+    reference.kind.audit_tier() == AuditTier::Primary && !reference.is_local_reusable_workflow()
 }
 
-fn resolve_reference(
-    located: &LocatedReference,
-    client: &GitHubClient,
-    cache: &mut HashMap<(String, String, String), ResolvedRef>,
-) -> Result<(ResolvedReference, bool), ScanError> {
-    let reference = &located.reference;
-    let comment_match = comment_matches_ref(reference);
+impl ScanStats {
+    fn record(&mut self, row: &ReferenceReport) {
+        let reference = &row.resolved.located.reference;
+        self.references += 1;
+        if is_primary(reference) {
+            self.primary += 1;
+        } else {
+            self.secondary += 1;
+        }
+        self.issues += row.issues.len();
+        self.config_blocked += row
+            .issues
+            .iter()
+            .filter(|issue| matches!(issue, AuditIssue::UpdateBlockedByConfig { .. }))
+            .count();
+        if row.planned.is_some() {
+            self.planned += 1;
+        } else if reference.is_updatable() && audit::blocks_update(&row.issues) {
+            self.blocked += 1;
+        }
+    }
+}
 
-    if reference.is_local_reusable_workflow()
-        || reference.kind.audit_tier() == crate::engine::AuditTier::Secondary
-    {
-        let placeholder = ResolvedRef {
+fn scan_reference<'a>(
+    located: LocatedReference,
+    config: &ActioneerConfig,
+    client: &'a GitHubClient,
+    repositories: &mut HashMap<(String, String), Repository<'a>>,
+) -> Result<ReferenceReport, ScanError> {
+    let mut resolved = ResolvedReference {
+        comment_match: comment_matches_ref(&located.reference),
+        located,
+        current: ResolvedRef {
             sha: String::new(),
-            ref_kind: crate::github::RefKind::Sha,
+            ref_kind: RefKind::Sha,
             published_at: None,
-        };
-        return Ok((
-            ResolvedReference {
-                located: located.clone(),
-                current: placeholder,
-                comment_match,
-            },
-            false,
-        ));
-    }
-
-    let (owner, repo, git_ref) = match (
-        reference.owner.as_deref(),
-        reference.repo.as_deref(),
-        reference.git_ref.as_deref(),
-    ) {
-        (Some(o), Some(r), Some(g)) => (o, r, g),
-        _ => {
-            let placeholder = ResolvedRef {
-                sha: String::new(),
-                ref_kind: crate::github::RefKind::Sha,
-                published_at: None,
-            };
-            return Ok((
-                ResolvedReference {
-                    located: located.clone(),
-                    current: placeholder,
-                    comment_match,
-                },
-                true,
-            ));
+        },
+    };
+    let reference = &resolved.located.reference;
+    let skip =
+        !is_primary(reference) || (config.skip_branches && reference.pin_kind == PinKind::Branch);
+    let coordinates = match (&reference.owner, &reference.repo, &reference.git_ref) {
+        (Some(owner), Some(repo), Some(git_ref)) if !skip && !git_ref.is_empty() => {
+            Some((owner, repo, git_ref))
         }
+        _ => None,
+    };
+    let Some((owner, repo, git_ref)) = coordinates else {
+        let mut issues = audit::evaluate(
+            &resolved,
+            &Default::default(),
+            config,
+            &CommentTagResolution::NotApplicable,
+        );
+        if !skip {
+            issues.push(AuditIssue::ResolutionFailed {
+                message: "missing repository or ref in uses: value".into(),
+            });
+        }
+        return Ok(ReferenceReport {
+            resolved,
+            issues,
+            planned: None,
+        });
     };
 
-    match cached_resolve(client, owner, repo, git_ref, cache) {
-        Ok(current) => Ok((
-            ResolvedReference {
-                located: located.clone(),
-                current,
-                comment_match,
-            },
-            false,
-        )),
-        Err(_) => {
-            let placeholder = ResolvedRef {
-                sha: String::new(),
-                ref_kind: crate::github::RefKind::Sha,
-                published_at: None,
-            };
-            Ok((
-                ResolvedReference {
-                    located: located.clone(),
-                    current: placeholder,
-                    comment_match,
-                },
-                true,
-            ))
+    let key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+    let source = repositories
+        .entry(key)
+        .or_insert_with(|| Repository::new(client, owner, repo));
+    let mut failure = None;
+    match source.resolve(git_ref) {
+        Ok(current) => resolved.current = current,
+        Err(error) => failure = Some(error.message()?),
+    }
+    let comment = resolve_comment_tag(reference, source)?;
+    let empty = releases::ReleaseCatalog::default();
+    let mut releases = None;
+    if failure.is_none() && needs_releases(reference, &comment) {
+        match source.releases(config.min_release_age) {
+            Ok(list) => releases = Some(list),
+            Err(error) => failure = Some(error.message()?),
         }
     }
-}
-
-/// For SHA pins with a semver comment, resolve that tag once to verify the official release SHA.
-fn resolve_comment_tag_sha(
-    reference: &crate::engine::ActionReference,
-    client: &GitHubClient,
-    owner: &str,
-    repo: &str,
-    cache: &mut HashMap<(String, String, String), ResolvedRef>,
-) -> CommentTagResolution {
-    if !matches!(reference.pin_kind, PinKind::FullSha | PinKind::ShortSha) {
-        return CommentTagResolution::NotApplicable;
-    }
-    let Some(comment) = reference.line_comment.as_deref() else {
-        return CommentTagResolution::NotApplicable;
+    let releases = releases.as_deref().unwrap_or(&empty);
+    let release_tag = match &comment {
+        CommentTagResolution::Resolved { tag, sha }
+            if sha.eq_ignore_ascii_case(&resolved.current.sha) =>
+        {
+            Some(tag)
+        }
+        _ if reference.pin_kind == PinKind::Tag => reference.git_ref.as_ref(),
+        _ => None,
     };
-    if !matches!(classify_tag(comment), TagShape::FullSemver(_)) {
-        return CommentTagResolution::NotApplicable;
+    if let Some(tag) = release_tag
+        && let Some(date) = releases.published_at(tag)
+    {
+        resolved.current.published_at = Some(date.clone());
     }
+    let mut issues = audit::evaluate(&resolved, releases, config, &comment);
+    if let Some(message) = failure {
+        issues.push(AuditIssue::ResolutionFailed { message });
+    }
+    let planned = match plan::propose(&resolved, releases, config, source, &issues) {
+        Ok(Some(_)) if reference.line.is_none() => {
+            issues.push(AuditIssue::ResolutionFailed {
+                message: "cannot identify a unique source line for this update".into(),
+            });
+            None
+        }
+        Ok(change) => change,
+        Err(error) => {
+            issues.push(AuditIssue::ResolutionFailed {
+                message: format!("update lookup failed for {}", error.message()?),
+            });
+            None
+        }
+    };
+    Ok(ReferenceReport {
+        resolved,
+        issues,
+        planned,
+    })
+}
 
-    match cached_resolve(client, owner, repo, comment, cache) {
-        Ok(resolved) => CommentTagResolution::Resolved {
-            tag: comment.to_string(),
-            sha: resolved.sha,
-        },
-        Err(error) => CommentTagResolution::Failed {
-            tag: comment.to_string(),
-            reason: safe_resolution_failure_reason(&error),
-        },
+fn needs_releases(reference: &ActionReference, comment: &CommentTagResolution) -> bool {
+    match reference.pin_kind {
+        PinKind::Tag => true,
+        PinKind::FullSha | PinKind::ShortSha => {
+            matches!(comment, CommentTagResolution::Resolved { .. })
+                || reference
+                    .line_comment
+                    .as_deref()
+                    .is_some_and(|tag| matches!(classify_tag(tag), TagShape::MajorOnly(_)))
+        }
+        _ => false,
     }
 }
 
-fn safe_resolution_failure_reason(error: &GitHubError) -> &'static str {
-    match error {
-        GitHubError::Offline => "offline cache miss",
-        GitHubError::Http { .. } => "GitHub API request failed",
-        GitHubError::RateLimited => "GitHub API rate limit exceeded",
-        GitHubError::NotFound { .. } => "tag not found on GitHub",
-        GitHubError::CacheRead(_) => "cache read failed",
-        GitHubError::CacheWrite(_) => "cache write failed",
-        GitHubError::Json(_) | GitHubError::InvalidData(_) => "invalid cached or GitHub response",
-        GitHubError::Transport(_) => "GitHub transport failed",
+fn resolve_comment_tag(
+    reference: &ActionReference,
+    repository: &mut Repository<'_>,
+) -> Result<CommentTagResolution, ScanError> {
+    if matches!(reference.pin_kind, PinKind::FullSha | PinKind::ShortSha)
+        && let Some(tag) = reference.line_comment.as_ref()
+        && matches!(classify_tag(tag), TagShape::FullSemver(_))
+    {
+        return Ok(match repository.resolve(tag) {
+            Ok(resolved) => CommentTagResolution::Resolved {
+                tag: tag.clone(),
+                sha: resolved.sha,
+            },
+            Err(error) => CommentTagResolution::Failed {
+                message: error.message()?,
+            },
+        });
     }
-}
-
-fn cached_resolve(
-    client: &GitHubClient,
-    owner: &str,
-    repo: &str,
-    git_ref: &str,
-    cache: &mut HashMap<(String, String, String), ResolvedRef>,
-) -> Result<ResolvedRef, GitHubError> {
-    let key = (owner.to_string(), repo.to_string(), git_ref.to_string());
-    if let Some(cached) = cache.get(&key) {
-        return Ok(cached.clone());
-    }
-    let resolved = client.resolve_ref(owner, repo, git_ref)?;
-    cache.insert(key, resolved.clone());
-    Ok(resolved)
-}
-
-fn fetch_releases(
-    client: &GitHubClient,
-    owner: &str,
-    repo: &str,
-    cache: &mut HashMap<(String, String), Vec<Release>>,
-) -> Result<Vec<Release>, ScanError> {
-    let key = (owner.to_string(), repo.to_string());
-    if let Some(cached) = cache.get(&key) {
-        return Ok(cached.clone());
-    }
-    let releases = client.list_releases(owner, repo)?;
-    cache.insert(key, releases.clone());
-    Ok(releases)
+    Ok(CommentTagResolution::NotApplicable)
 }

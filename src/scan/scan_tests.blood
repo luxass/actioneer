@@ -179,13 +179,10 @@ test "scan verifies full SHA provenance independently of comment syntax" {
 }
 
 test "scan secondary references and local workflows" {
-    provide { std.sys.Host } {
-        let reference = ActionReference { raw: "./build", kind: .LocalAction, pin_kind: .Unpinned, job_id: "ci" }
-        let repositories: Map<str, RepositoryCache> = Map.new()
-        let local = assess(Config {}, reference, mut repositories)?
-        assert std.json.encode(local.issues) == r#"[{"kind":"secondary-reference","reference_kind":"local"}]"#
-        assert std.json.encode(local.comment_match) == "\"NoComment\""
-        reference.kind = .ReusableWorkflow
-        assert assess(Config {}, reference, mut repositories)?.issues.is_empty()
-    }
+    let reference = ActionReference { raw: "./build", kind: .LocalAction, pin_kind: .Unpinned, job_id: "ci" }
+    let local = assess_pin(Config {}, reference, written_pin(reference))
+    assert std.json.encode(local.issues) == r#"[{"kind":"secondary-reference","reference_kind":"local"}]"#
+    assert std.json.encode(local.comment_match) == "\"NoComment\""
+    reference.kind = .ReusableWorkflow
+    assert assess_pin(Config {}, reference, written_pin(reference)).issues.is_empty()
 }

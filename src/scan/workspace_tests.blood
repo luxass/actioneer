@@ -23,7 +23,7 @@ priv fn offline_scan(paths: Vec<str>, pin: PinMode) -> AuditReport
     needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock } fails { NotFound } {
     std.sys.Env.Test.set("ACTIONEER_CACHE", "/cache")
     let invocation = Invocation { command: "audit", config: Config { offline: true, pin }, paths: paths.clone() }
-    scan_workspace(invocation).value()?.audit
+    provide { std.tasks.Tasks.Deterministic } { scan_workspace(invocation).value()?.audit }
 }
 
 priv fn scan_basic_workflow(directory: str, paths: Vec<str>) -> Stats needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, GithubError, NotFound } {

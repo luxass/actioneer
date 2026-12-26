@@ -1,12 +1,11 @@
 //! Interactive terminal interface for selecting and applying planned updates.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{
     io::{self, Stdout, stdout},
     panic,
 };
 
-use crossterm::event::KeyCode;
 use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -14,11 +13,10 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::config::ActioneerConfig;
-use crate::scan::ApplyReport;
+use crate::scan::{ApplyReport, ScanError, apply};
 
-use self::app::{App, ScanPhase};
-
-use self::view::DisplayRow;
+use self::app::{App, Exit, ScanPhase};
+use self::event::{Event, EventHandler};
 
 mod app;
 mod event;
@@ -107,17 +105,20 @@ impl<O: TerminalOps> Drop for TerminalSession<O> {
     }
 }
 
+/// Terminal or workspace scan failures during an interactive update.
 #[derive(Debug)]
-/// Errors that prevent the terminal interface from running or restoring state.
 pub enum TuiError {
     /// Terminal input, drawing, setup, or cleanup failed.
     Io(io::Error),
+    /// The background scan failed before it produced a report.
+    Scan(ScanError),
 }
 
 impl std::fmt::Display for TuiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => write!(f, "terminal I/O error: {e}"),
+            Self::Scan(e) => write!(f, "scan failed: {e}"),
         }
     }
 }
@@ -126,6 +127,7 @@ impl std::error::Error for TuiError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
+            Self::Scan(e) => Some(e),
         }
     }
 }
@@ -161,9 +163,9 @@ pub struct TuiOutcome {
 ///
 /// # Errors
 ///
-/// Returns [`TuiError`] when terminal setup, event handling, drawing, or explicit
-/// restoration fails. A state-aware guard still attempts best-effort cleanup on
-/// every partially initialized or error return path.
+/// Returns [`TuiError::Scan`] when the user dismisses a failed scan, or
+/// [`TuiError::Io`] if terminal setup, input, drawing, or restoration fails.
+/// A guard attempts cleanup even if setup only partially succeeded.
 pub fn run_app(
     config: ActioneerConfig,
     workflow_paths: Vec<PathBuf>,
@@ -186,66 +188,35 @@ fn event_loop(
     config: ActioneerConfig,
     workflow_paths: Vec<PathBuf>,
 ) -> Result<TuiOutcome, TuiError> {
-    use crossterm::event::KeyModifiers;
-
-    use self::event::{Event, EventHandler};
-
-    let mut app = App::new(config, workflow_paths);
-    let events = EventHandler::new(100);
-
+    let mut events = EventHandler::new(config.clone(), workflow_paths);
+    let mut app = App::new(config);
     loop {
-        app.poll_scan();
         terminal.draw(|frame| ui::render(frame, &mut app))?;
-
-        match events.next() {
-            None => break,
-            Some(Event::Tick) => app.on_tick(),
-            Some(Event::Resize) => {}
-            Some(Event::Key(key)) => {
-                if matches!(
-                    (key.code, key.modifiers),
-                    (KeyCode::Char('c'), KeyModifiers::CONTROL)
-                ) {
-                    app.quit();
-                } else if app.phase == ScanPhase::Ready {
-                    handle_ready_key(&mut app, key.code);
-                } else if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                    app.quit();
+        match events.next()? {
+            Event::Tick => app.on_tick(),
+            Event::Resize => {}
+            Event::ScanFinished(result) => app.finish_scan(result),
+            Event::Key(key) => {
+                if let Some(exit) = app.handle_key(key) {
+                    return finish_update(app, exit);
                 }
             }
         }
-
-        if app.should_quit {
-            break;
-        }
     }
-
-    Ok(TuiOutcome {
-        apply_report: app.apply_report,
-        apply_error: app.apply_error,
-    })
 }
 
-fn handle_ready_key(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-        KeyCode::Char(' ') => app.toggle_current(),
-        KeyCode::Char('a') => app.select_all(),
-        KeyCode::Char('n') => app.select_none(),
-        KeyCode::Enter => {
-            if app
-                .focused_display_row()
-                .and_then(|idx| app.list_view.row(idx))
-                .is_some_and(|row| matches!(row, DisplayRow::GroupHeader(_)))
-            {
-                app.toggle_current();
-            } else {
-                app.apply_selected();
+fn finish_update(app: App, exit: Exit) -> Result<TuiOutcome, TuiError> {
+    match (app.phase, exit) {
+        (ScanPhase::Failed(error), _) => Err(TuiError::Scan(error)),
+        (ScanPhase::Ready(report), Exit::Apply(targets)) => {
+            let mut outcome = TuiOutcome::default();
+            match apply(Path::new("."), &report, &targets, &app.config, false) {
+                Ok(result) => outcome.apply_report = Some(result),
+                Err(error) => outcome.apply_error = Some(error.to_string()),
             }
+            Ok(outcome)
         }
-        KeyCode::Char('q') | KeyCode::Esc => app.quit(),
-        _ => {}
+        _ => Ok(TuiOutcome::default()),
     }
 }
 

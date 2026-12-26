@@ -1,65 +1,59 @@
-use std::{
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crossterm::event::{self, Event as CxEvent, KeyEvent};
+
+use crate::cache::cache_dir;
+use crate::config::ActioneerConfig;
+use crate::github::GitHubClient;
+use crate::scan::{ScanError, ScanReport, scan_workspace};
 
 pub(super) enum Event {
     Tick,
     Key(KeyEvent),
     Resize,
+    ScanFinished(Result<ScanReport, ScanError>),
 }
 
 pub(super) struct EventHandler {
-    rx: mpsc::Receiver<Event>,
+    scan: Option<JoinHandle<Result<ScanReport, ScanError>>>,
 }
 
 impl EventHandler {
-    /// Spawn a background thread that polls crossterm events and sends ticks at
-    /// `tick_ms` millisecond intervals.
-    pub(super) fn new(tick_ms: u64) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let rate = Duration::from_millis(tick_ms);
-
-        thread::spawn(move || {
-            let mut last_tick = Instant::now();
-            loop {
-                let timeout = rate
-                    .checked_sub(last_tick.elapsed())
-                    .unwrap_or(Duration::ZERO);
-
-                if event::poll(timeout).unwrap_or(false)
-                    && let Ok(ev) = event::read()
-                {
-                    let msg = match ev {
-                        CxEvent::Key(k) => Some(Event::Key(k)),
-                        CxEvent::Resize(_, _) => Some(Event::Resize),
-                        _ => None,
-                    };
-                    if let Some(m) = msg
-                        && tx.send(m).is_err()
-                    {
-                        break;
-                    }
-                }
-
-                if last_tick.elapsed() >= rate {
-                    if tx.send(Event::Tick).is_err() {
-                        break;
-                    }
-                    last_tick = Instant::now();
-                }
-            }
+    pub(super) fn new(config: ActioneerConfig, workflow_paths: Vec<PathBuf>) -> Self {
+        let scan = thread::spawn(move || {
+            let client = GitHubClient::new(&config, cache_dir());
+            scan_workspace(Path::new("."), &workflow_paths, &config, &client)
         });
-
-        Self { rx }
+        Self { scan: Some(scan) }
     }
 
-    /// Block until the next event is available. Returns `None` when the sender
-    /// thread has exited (channel closed).
-    pub(super) fn next(&self) -> Option<Event> {
-        self.rx.recv().ok()
+    /// Only the spinner needs ticks. Once the scan finishes, wait for input
+    /// instead of redrawing the same list ten times a second.
+    pub(super) fn next(&mut self) -> io::Result<Event> {
+        loop {
+            if self.scan.is_some() {
+                let input = event::poll(Duration::from_millis(100))?;
+                // Deliver a completed scan before consuming a queued quit key.
+                if let Some(scan) = self.scan.take_if(|worker| worker.is_finished()) {
+                    let result = scan.join().unwrap_or_else(|_| {
+                        Err(ScanError::Io(io::Error::other(
+                            "scan worker exited unexpectedly",
+                        )))
+                    });
+                    return Ok(Event::ScanFinished(result));
+                }
+                if !input {
+                    return Ok(Event::Tick);
+                }
+            }
+            match event::read()? {
+                CxEvent::Key(key) => return Ok(Event::Key(key)),
+                CxEvent::Resize(_, _) => return Ok(Event::Resize),
+                _ => {}
+            }
+        }
     }
 }

@@ -1,5 +1,7 @@
 //! Flat display rows built from collapsible workflow groups.
 
+use ratatui::text::Span;
+
 use super::selection::WorkflowGroup;
 
 /// One rendered line in the planned-changes list.
@@ -13,95 +15,93 @@ pub(super) enum DisplayRow {
 /// Scrollable list of display rows derived from workflow groups.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ListView {
-    pub(super) rows: Vec<DisplayRow>,
+    rows: Vec<DisplayRow>,
+    pub(super) focus: usize,
+    pub(super) viewport_rows: usize,
+    scroll_offset: usize,
+    from_width: u16,
+    to_width: u16,
 }
 
 impl ListView {
-    pub(super) fn rebuild(groups: &[WorkflowGroup]) -> Self {
-        let mut rows = Vec::new();
-        for (group_idx, group) in groups.iter().enumerate() {
-            if group_idx > 0 {
-                rows.push(DisplayRow::Spacer);
-                rows.push(DisplayRow::Spacer);
+    pub(super) fn new(groups: &[WorkflowGroup]) -> Self {
+        let mut view = Self::default();
+        // Measure once so columns stay aligned as the user scrolls or folds groups.
+        let cells = |label: &str| Span::raw(label).width().clamp(7, 26) as u16;
+        for entry in groups.iter().flat_map(|group| &group.items) {
+            view.from_width = view.from_width.max(cells(&entry.from_label));
+            view.to_width = view.to_width.max(cells(&entry.to_label));
+        }
+        view.rebuild(groups);
+        view
+    }
+
+    /// Reserve 16 cells for the action when possible and at least 7 per pin.
+    /// A short label gives its unused space to the other pin, then to the action.
+    pub(super) fn pin_widths(&self, available: u16) -> (u16, u16) {
+        let budget = available.saturating_sub(16).max(14);
+        let from = self.from_width.min(budget / 2);
+        let to = self.to_width.min(budget - from);
+        (self.from_width.min(budget - to), to)
+    }
+
+    /// A collapse only changes rows after the focused header, so its index stays valid.
+    pub(super) fn rebuild(&mut self, groups: &[WorkflowGroup]) {
+        self.rows.clear();
+        for (group, workflow) in groups.iter().enumerate() {
+            if group > 0 {
+                self.rows.push(DisplayRow::Spacer);
             }
-            rows.push(DisplayRow::GroupHeader(group_idx));
-            if !group.collapsed && !group.items.is_empty() {
-                rows.push(DisplayRow::Spacer);
-                for item_idx in 0..group.items.len() {
-                    rows.push(DisplayRow::Action {
-                        group: group_idx,
-                        item: item_idx,
-                    });
+            self.rows.push(DisplayRow::GroupHeader(group));
+            if !workflow.collapsed {
+                for item in 0..workflow.items.len() {
+                    self.rows.push(DisplayRow::Action { group, item });
                 }
             }
         }
-        Self { rows }
+        self.focus_row(self.focus);
     }
 
-    pub(super) fn focusable_row_indices(&self) -> Vec<usize> {
+    pub(super) fn focused_row(&self) -> Option<DisplayRow> {
+        self.rows.get(self.focus).copied()
+    }
+
+    pub(super) fn visible_rows(&self) -> impl Iterator<Item = (DisplayRow, bool)> {
         self.rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.is_focusable())
-            .map(|(idx, _)| idx)
-            .collect()
+            .skip(self.scroll_offset)
+            .take(self.viewport_rows)
+            .map(move |(i, &row)| (row, i == self.focus))
     }
 
-    pub(super) fn row(&self, index: usize) -> Option<DisplayRow> {
-        self.rows.get(index).copied()
+    /// Use display coordinates for both scrolling and page jumps. Spacers are
+    /// single rows between groups, never the first or last row.
+    pub(super) fn focus_row(&mut self, row: usize) {
+        let mut target = row.min(self.rows.len().saturating_sub(1));
+        if self.rows.get(target) == Some(&DisplayRow::Spacer) {
+            target = if target > self.focus {
+                target + 1
+            } else {
+                target - 1
+            };
+        }
+        self.focus = target;
+        self.keep_focus_visible();
     }
-}
 
-impl DisplayRow {
-    pub(super) fn is_focusable(self) -> bool {
-        !matches!(self, Self::Spacer)
+    pub(super) fn set_viewport_rows(&mut self, rows: usize) {
+        self.viewport_rows = rows;
+        self.keep_focus_visible();
     }
-}
 
-/// Map a focus index (among focusable rows) to a display row index.
-pub(super) fn focus_to_row(focusable: &[usize], focus_index: usize) -> Option<usize> {
-    focusable.get(focus_index).copied()
-}
-
-/// Move within focusable rows, wrapping at bounds.
-pub(super) fn move_focus(focusable: &[usize], current: usize, delta: isize) -> usize {
-    if focusable.is_empty() {
-        return 0;
-    }
-    let last = focusable.len() - 1;
-    (current as isize + delta).clamp(0, last as isize) as usize
-}
-
-/// Keep the focused display row visible in a viewport of `visible_rows` lines.
-pub(super) fn scroll_for_focus(
-    focusable: &[usize],
-    focus_index: usize,
-    current_scroll: usize,
-    visible_rows: usize,
-) -> usize {
-    if visible_rows == 0 {
-        return 0;
-    }
-    let Some(&row) = focusable.get(focus_index) else {
-        return current_scroll;
-    };
-    if row < current_scroll {
-        return row;
-    }
-    if row >= current_scroll + visible_rows {
-        return row.saturating_sub(visible_rows - 1);
-    }
-    current_scroll
-}
-
-pub(super) fn group_header_label(group: &WorkflowGroup) -> String {
-    let chevron = if group.collapsed { "▸" } else { "▾" };
-    let name = group.workflow_name();
-    let count = group.items.len();
-    if group.collapsed {
-        format!("{chevron} {name}  ({count})")
-    } else {
-        format!("{chevron} {name}")
+    fn keep_focus_visible(&mut self) {
+        if self.viewport_rows == 0 {
+            return;
+        }
+        let first = (self.focus + 1).saturating_sub(self.viewport_rows);
+        let last = self.rows.len().saturating_sub(self.viewport_rows);
+        self.scroll_offset = self.scroll_offset.clamp(first, self.focus.min(last));
     }
 }
 
@@ -121,14 +121,14 @@ mod tests {
                 items: vec![
                     SelectableItem {
                         line: 1,
-                        action: "actions/checkout@v4".into(),
+                        action: "actions/checkout".into(),
                         from_label: "v4".into(),
                         to_label: "v4.2.0".into(),
                         selected: false,
                     },
                     SelectableItem {
                         line: 2,
-                        action: "actions/setup-go@v5".into(),
+                        action: "actions/setup-go".into(),
                         from_label: "v5".into(),
                         to_label: "v5.2.0".into(),
                         selected: false,
@@ -140,7 +140,7 @@ mod tests {
                 collapsed: true,
                 items: vec![SelectableItem {
                     line: 3,
-                    action: "azure/setup-helm@v4".into(),
+                    action: "azure/setup-helm".into(),
                     from_label: "v4".into(),
                     to_label: "v4.2.0".into(),
                     selected: false,
@@ -151,15 +151,13 @@ mod tests {
 
     #[test]
     fn rebuild_inserts_spacer_and_hides_collapsed_actions() {
-        let view = ListView::rebuild(&sample_groups());
+        let view = ListView::new(&sample_groups());
         assert_eq!(
             view.rows,
             vec![
                 DisplayRow::GroupHeader(0),
-                DisplayRow::Spacer,
                 DisplayRow::Action { group: 0, item: 0 },
                 DisplayRow::Action { group: 0, item: 1 },
-                DisplayRow::Spacer,
                 DisplayRow::Spacer,
                 DisplayRow::GroupHeader(1),
             ]
@@ -167,20 +165,14 @@ mod tests {
     }
 
     #[test]
-    fn focusable_skips_spacers() {
-        let view = ListView::rebuild(&sample_groups());
-        let focusable = view.focusable_row_indices();
-        assert!(!focusable.is_empty());
-        assert!(view.rows[focusable[0]].is_focusable());
-        for &idx in &focusable {
-            assert_ne!(view.rows[idx], DisplayRow::Spacer);
-        }
-    }
-
-    #[test]
-    fn move_focus_clamps_at_bounds() {
-        let focusable = vec![0, 2, 4];
-        assert_eq!(move_focus(&focusable, 0, -1), 0);
-        assert_eq!(move_focus(&focusable, 2, 1), 2);
+    fn focus_skips_spacers_in_both_directions() {
+        let mut view = ListView::new(&sample_groups());
+        view.set_viewport_rows(2);
+        view.focus_row(3);
+        assert_eq!(view.focused_row(), Some(DisplayRow::GroupHeader(1)));
+        assert_eq!(view.scroll_offset, 3);
+        view.focus_row(3);
+        assert_eq!(view.focus, 2);
+        assert_eq!(view.scroll_offset, 2);
     }
 }

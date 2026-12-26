@@ -52,6 +52,19 @@ fn update_apply_uses_non_interactive_apply_path() {
 }
 
 #[test]
+fn redirected_interactive_update_explains_how_to_print_a_plan() {
+    let output = run_actioneer(&["--offline"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("requires a terminal"), "{error}");
+    assert!(
+        error.contains("--mode plain") && error.contains("--mode json"),
+        "{error}"
+    );
+}
+
+#[test]
 fn update_plain_mode_remains_non_interactive() {
     let output = run_actioneer(&["update", "--mode", "plain"]);
     let (stdout, _) = assert_success(&output);

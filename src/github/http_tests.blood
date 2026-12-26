@@ -1,0 +1,201 @@
+namespace actioneer
+
+// tests/github.rs: run the real curl transport against a loopback-only server.
+test "real_http_client_resolves_lightweight_annotated_branch_and_abbreviated_pins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/repos/actions/checkout/git/ref/tags/v4", body: github_fixture("git_ref_tag_lightweight.json")? },
+            MockRoute { path: "/repos/example/repo/git/ref/tags/v1.0.0", body: github_fixture("git_ref_tag_annotated.json")? },
+            MockRoute { path: "/repos/example/repo/git/tags/aabbccdd11223344556677889900aabbccdd1122", body: github_fixture("git_tag_annotated_deref.json")? },
+            MockRoute { path: "/repos/actions/checkout/git/ref/heads/main", body: github_fixture("git_ref_branch_main.json")? },
+            MockRoute { path: "/repos/actions/checkout/commits/a81bbbf", body: r#"{"sha":"a81bbbf8298c0fa03ea29cdc473d45769f953675"}"# },
+        ]
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github(routes) { url =>
+                let config = Config { no_cache: true, github_api: .Some("$url/") }
+                let current = github_resolve_ref(config, "actions", "checkout", "v4")?
+                assert current.sha == "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+                assert current.ref_kind == .Tag
+                let short = github_resolve_ref(config, "actions", "checkout", "a81bbbf")?
+                assert short.sha == current.sha
+                assert short.ref_kind == .Sha
+                let main = github_resolve_ref(config, "actions", "checkout", "main")?
+                assert main.sha == "b4ffde65f46336ab88eb53be808477a3936bae11"
+                assert main.ref_kind == .Branch
+                let release = github_resolve_ref(config, "example", "repo", "v1.0.0")?
+                assert release.sha == "deadbeefdeadbeefdeadbeefdeadbeef12345678"
+                assert release.ref_kind == .Tag
+            }?
+        }
+        assert !std.sys.Fs.exists(dir.join("github")?)?
+    }
+}
+
+test "GitHub caches a verified short SHA for online and offline reuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        let route = MockRoute { path: "/repos/o/r/commits/A81BBBF", body: "{\"sha\":\"$sha\"}" }
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            let fetched = with_mock_github([route]) { url =>
+                resolve_ref(Config { github_api: .Some(url.clone()) }, "o", "r", "A81BBBF")
+            }?
+            let expected = ResolvedRef { sha, ref_kind: .Sha }
+            assert fetched.value()? == expected
+            assert std.sys.Fs.exists(dir.join("github/o/r/refs/commits/A81BBBF.json")?)?
+            provide { GithubNoTokenEnv } {
+                for config in [Config {}, Config { offline: true }] {
+                    assert github_resolve_ref(config, "o", "r", "A81BBBF")? == expected
+                }
+            }
+        }
+    }
+}
+
+test "branch_names_have_distinct_request_paths_and_offline_cache_entries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let branch = github_fixture("git_ref_branch_main.json")?
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/repos/o/r/git/ref/heads/release/v1", body: branch.clone() },
+            MockRoute { path: "/repos/o/r/git/ref/heads/release%252Fv1", body: github_fixture("git_ref_tag_lightweight.json")? },
+            MockRoute { path: "/repos/o/r/git/ref/heads/fix/%E7%95%8C%2312", body: branch },
+        ]
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github(routes) { url =>
+                for config in [Config { github_api: .Some(url.clone()) }, Config { offline: true }] {
+                    let slash = github_resolve_ref(config, "o", "r", "release/v1")?
+                    let literal = github_resolve_ref(config, "o", "r", "release%2Fv1")?
+                    let unicode = github_resolve_ref(config, "o", "r", "fix/界#12")?
+                    assert slash.sha == "b4ffde65f46336ab88eb53be808477a3936bae11"
+                    assert literal.sha == "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+                    assert unicode.sha == slash.sha
+                }
+            }?
+        }
+    }
+}
+
+test "http_errors_and_invalid_git_objects_cannot_be_cached_as_commit_pins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tags = "/repos/o/r/git/ref/tags"
+        let tree = github_fixture("git_ref_tag_lightweight.json")?.replace("\"commit\"", "\"tree\"")
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "$tags/v1", status: 403, body: "private" },
+            MockRoute { path: "$tags/v2", status: 429, body: "private" },
+            MockRoute { path: "$tags/v3", status: 503, body: "private" },
+            MockRoute { path: "$tags/v4", body: "not-json" },
+            MockRoute { path: "$tags/v5", body: r#"{"object":{"sha":"incomplete","type":"commit"}}"# },
+            MockRoute { path: "$tags/v6", body: tree },
+            MockRoute { path: "$tags/v7", status: 302, body: "private" },
+            MockRoute { path: "/repos/o/r/commits/1234567", body: r#"{"sha":"a81bbbf8298c0fa03ea29cdc473d45769f953675"}"# },
+            MockRoute { path: "$tags/v99", status: 404, body: "private" },
+        ]
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github(routes) { url =>
+                let config = Config { github_api: .Some(url.clone()) }
+                for pin in ["v1", "v2"] {
+                    assert resolve_ref(config, "o", "r", pin).err() == .Some("GitHub API rate limit exceeded")
+                }
+                assert resolve_ref(config, "o", "r", "v3").err() == .Some("GitHub API error (HTTP 503)")
+                assert resolve_ref(config, "o", "r", "v4").err().get()?.starts_with("JSON error:")
+                for pin in ["v5", "v6", "1234567"] {
+                    assert resolve_ref(config, "o", "r", pin).err().get()?.starts_with("invalid GitHub data:")
+                }
+                assert resolve_ref(config, "o", "r", "v7").err() == .Some("GitHub API error (HTTP 302)")
+                assert resolve_ref(config, "o", "r", "v99").err() == .Some("o/r@v99: ref not found on GitHub")
+            }?
+        }
+        assert !std.sys.Fs.exists(dir.join("github")?)?
+    }
+}
+
+test "releases_use_raw_page_size_before_filtering_unpublished_entries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let draft = GithubReleaseItem { tag_name: "v5.0.0", prerelease: false }
+        let page = std.json.encode(Vec.filled(100, draft))
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/repos/o/r/releases?per_page=100&page=1", body: page },
+            MockRoute { path: "/repos/o/r/releases?per_page=100&page=2", body: github_fixture("releases_checkout.json")? },
+        ]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("GITHUB_TOKEN", "not a real token")
+            let releases = with_mock_github(routes) { url =>
+                github_list_releases(Config { github_api: .Some(url.clone()) }, "o", "r")?
+            }?
+            assert releases.len() == 2
+            assert releases[1].tag_name == "v4.2.0"
+        }
+    }
+}
+
+test "online_refreshes_expired_refs_and_releases_but_offline_reuses_them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let old = GithubCachedRef { sha: std.text.repeat("a", 40), ref_kind: "tag", fetched_at: 1 }
+        seed_github_ref(dir.path(), "o", "r", "tags", "v4", old)?
+        let releases = dir.join("github/o/r/releases")?
+        std.sys.Fs.make_dir_all(releases)?
+        std.sys.write_text("$releases/index.json", r#"{"releases":[],"fetched_at":1}"#)?
+        let tag = "/repos/o/r/git/ref/tags/v4"
+        let index = "/repos/o/r/releases?per_page=100&page=1"
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            let offline = Config { offline: true }
+            assert github_resolve_ref(offline, "o", "r", "v4")?.sha == old.sha
+            assert github_list_releases(offline, "o", "r")?.is_empty()
+
+            // Refresh failures must leave both old entries available offline, never online.
+            with_mock_github([
+                MockRoute { path: tag.clone(), status: 503, body: "down" },
+                MockRoute { path: index.clone(), status: 503, body: "down" },
+            ]) { url =>
+                let refresh = Config { github_api: .Some(url.clone()) }
+                assert resolve_ref(refresh, "o", "r", "v4").err() == .Some("GitHub API error (HTTP 503)")
+                let result = try github_list_releases(refresh, "o", "r")
+                assert result.err().get()?.message == "GitHub API error (HTTP 503)"
+            }?
+            assert github_resolve_ref(offline, "o", "r", "v4")?.sha == old.sha
+            assert github_list_releases(offline, "o", "r")?.is_empty()
+
+            with_mock_github([
+                MockRoute { path: tag, body: github_fixture("git_ref_tag_lightweight.json")? },
+                MockRoute { path: index, body: github_fixture("releases_checkout.json")? },
+            ]) { url =>
+                let online = Config { github_api: .Some(url.clone()) }
+                for config in [online.clone(), online, offline.clone()] {
+                    let current = github_resolve_ref(config, "o", "r", "v4")?
+                    assert current.sha == "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+                    assert github_list_releases(config, "o", "r")?.len() == 2
+                }
+            }?
+        }
+    }
+}
+
+test "GitHub dereferences only one validated tag object and never a branch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tag = github_fixture("git_ref_tag_annotated.json")?
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/repos/o/r/git/ref/heads/main", body: tag.clone() },
+            MockRoute { path: "/repos/o/r/git/ref/tags/v1", body: r#"{"object":{"sha":"../bogus","type":"tag"}}"# },
+            MockRoute { path: "/repos/o/r/git/ref/tags/v2", body: tag.clone() },
+            MockRoute { path: "/repos/o/r/git/tags/aabbccdd11223344556677889900aabbccdd1122", body: tag },
+        ]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("GITHUB_TOKEN", "not a real token")
+            with_mock_github(routes) { url =>
+                let config = Config { github_api: .Some(url.clone()), no_cache: true }
+                for pin in ["main", "v1", "v2"] {
+                    assert resolve_ref(config, "o", "r", pin).err().get()?.starts_with("invalid GitHub data:")
+                }
+            }?
+        }
+    }
+}

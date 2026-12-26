@@ -1,5 +1,41 @@
 namespace actioneer
 
+priv fn resolve_ref(config: Config, owner: str, repo: str, git_ref: str) -> Result<ResolvedRef, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    try {
+        .Ok(github_resolve_ref(config, owner, repo, git_ref)?)
+    } catch {
+        GithubError { message, .. } => .Err(message),
+    }
+}
+
+test "sha_classification_matches_engine_boundaries" {
+    assert github_ref_kind("abc123") == .Branch
+    assert github_ref_kind("aBc1234") == .Sha
+    assert github_ref_kind(std.text.repeat("f", 39)) == .Sha
+    assert github_ref_kind(std.text.repeat("F", 40)) == .Sha
+    assert github_ref_kind(std.text.repeat("f", 41)) == .Branch
+    assert github_ref_kind("abc123g") == .Branch
+}
+
+test "unsafe_paths_fail_before_cache_lookup" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let config = Config { offline: true }
+        let invalid = "invalid GitHub data: unsafe owner or repository name"
+        for name in ["", ".", "..", "o/r", "a\\b", "%2e%2e", "x?y", "a:b", "#r"] {
+            assert resolve_ref(config, name, "repo", "v1").err().get()? == invalid
+            assert resolve_ref(config, "owner", name, std.text.repeat("a", 40)).err().get()? == invalid
+            let releases = try github_list_releases(config, "owner", name)
+            assert releases.err().get()?.message == invalid
+        }
+        for pin in ["../main", "..\\main", "C:main", "", "a//b", "./v1", "main/", "a\nb"] {
+            assert resolve_ref(config, "o", "r", pin).err() == .Some("invalid GitHub data: unsafe ref path")
+        }
+        let valid = resolve_ref(config, "my-org", ".github_repo", "feature/foo")
+        assert valid.err() == .Some(github_offline_error().message)
+    }
+}
+
 test "GitHub offline full SHA and cache miss" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let config = Config { offline: true }
@@ -92,7 +128,9 @@ test "GitHub API decodes annotated tag objects and skips unpublished releases" {
 
 test "GitHub curl status mapping requires a status line" {
     assert github_response_body("[]\n200", "a/b")? == "[]"
+    assert github_response_body("[]\n299", "a/b")? == "[]"
     assert (try github_response_body("[]\n", "a/b")).is_err()
+    assert (try github_response_body("200", "a/b")).is_err()
     let missing = try github_response_body("{}\n404", "a/b@v1")
     assert missing.err().map { move e => e.message } == .Some("a/b@v1: ref not found on GitHub")
     for status in ["403", "429"] {
@@ -109,7 +147,7 @@ test "GitHub keeps URL parameters and path traversal out of repository lookups" 
     provide { std.sys.Env.Test, std.sys.Process.Test } {
         std.sys.Env.Test.set("GITHUB_TOKEN", "  fixture\n")
         assert github_token() == "fixture"
-        let rejected = try github_curl("https://api.github.com/", "bad\nheader")
+        let rejected = try github_curl(.GitHub { token: "bad\nheader" }, "a/b")
         assert rejected.err().map { move e => e.message } == .Some("invalid GitHub token")
     }
 }

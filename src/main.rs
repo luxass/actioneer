@@ -10,6 +10,10 @@ use clap::Parser;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.command.is_some() && !cli.paths.is_empty() {
+        eprintln!("error: put workflow paths after the subcommand");
+        return ExitCode::from(2);
+    }
 
     let root = Path::new(".");
     let mut cfg = match config::load(root) {

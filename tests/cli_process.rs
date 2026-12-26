@@ -27,6 +27,13 @@ fn assert_success(output: &Output) -> (String, String) {
 }
 
 #[test]
+fn paths_before_a_subcommand_cannot_fall_back_to_applying_the_default_workspace() {
+    let output = run_actioneer(&["ci.yml", "update", "--apply", "--offline"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("after the subcommand"));
+}
+
+#[test]
 fn update_dry_run_uses_non_interactive_apply_path() {
     let output = run_actioneer(&["update", "--dry-run"]);
     let (stdout, _) = assert_success(&output);

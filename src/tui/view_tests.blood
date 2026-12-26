@@ -1,0 +1,119 @@
+namespace actioneer
+
+priv fn tui_test_row(path: str) -> Row {
+    Row {
+        path: path.clone(),
+        reference: ActionReference { raw: "actions/checkout@v4", kind: .Action, pin_kind: .Tag, job_id: "ci" },
+        plan: Plan { from_ref: "v4", to_ref: "v5", from_version: .None, to_sha: "", to_comment: .None, reason: .SemverBump { level: .Major } },
+        from_label: "v4", to_label: "v5",
+    }
+}
+
+priv fn tui_test_keys(mut state: TuiSelector, rows: Vec<Row>, keys: str) -> TuiDecision {
+    let decoder = terminal.decoder()
+    loop {
+        let event = terminal.next_event(keys, mut decoder, true)
+        if event is .None { return .Continue }
+        let decision = tui_event(mut state, rows, event)
+        if !(decision is .Continue) { return decision }
+    }
+}
+
+test "tui groups contiguous workflows and skips spacer lines" {
+    let rows: Vec<Row> = [tui_test_row("ci.yml"), tui_test_row("ci.yml"), tui_test_row("lint.yml")]
+    let state = TuiSelector {}
+    tui_rebuild(mut state, rows)
+    assert state.lines.len() == 5
+    assert state.lines[3].offset == 6
+    assert state.selected.is_empty()
+    let _ = tui_test_keys(mut state, rows, "k\r")
+    assert state.lines.len() == 3 && state.lines[1].offset == 3
+    let _ = tui_test_keys(mut state, rows, " jj\x1b[Bjj")
+    assert state.focus == 4
+    let _ = tui_test_keys(mut state, rows, "\x1b[A")
+    assert state.focus == 3
+}
+
+test "tui submits original indices including folded selections in scan order" {
+    let rows: Vec<Row> = [tui_test_row("ci.yml"), tui_test_row("ci.yml"), tui_test_row("lint.yml")]
+    let state = TuiSelector {}
+    tui_rebuild(mut state, rows)
+    let _ = tui_test_keys(mut state, rows, "j\r")
+    assert state.prompt
+    let decision = tui_test_keys(mut state, rows, "jjj kkk k jj\r")
+    assert decision is .Submit { indices } && indices == [0, 2]
+}
+
+test "tui all and none include collapsed updates and quit never submits" {
+    let rows: Vec<Row> = [tui_test_row("ci.yml"), tui_test_row("lint.yml")]
+    let state = TuiSelector {}
+    tui_rebuild(mut state, rows)
+    let _ = tui_test_keys(mut state, rows, " a")
+    assert state.selected.len() == 2
+    let _ = tui_test_keys(mut state, rows, "n")
+    assert state.selected.is_empty()
+    assert tui_test_keys(mut state, rows, "aq") is .Cancel
+    assert tui_test_keys(mut state, rows, "\x03") is .Cancel
+    assert tui_test_keys(mut state, rows, "\x1b") is .Cancel
+}
+
+test "tui renders selected rows, workflow basenames and version labels" {
+    let rows: Vec<Row> = [tui_test_row(".github/workflows/ci.yml")]
+    let state = TuiSelector {}
+    tui_rebuild(mut state, rows)
+    let _ = tui_test_keys(mut state, rows, "j ")
+    let grid = terminal.new_grid(100, 24)
+    tui_draw(mut grid, mut state, rows)
+    assert terminal.cell_text(grid, 9, 5) == "c"
+    assert terminal.cell_text(grid, 3, 7) == "✓"
+    assert terminal.cell_text(grid, 23, 7) == " "
+    assert terminal.cell_text(grid, 41, 7) == "4"
+    assert terminal.cell_text(grid, 70, 7) == "5"
+    assert terminal.cell_text(grid, 56, 22) == "1"
+    assert terminal.cell_text(grid, 68, 22) == "q"
+    assert tui_label("v1 (1234567890123456789)", 12) == "v1 (…)"
+    assert tui_label("v1\x1b[2J", 26) == "v1\\e[2J"
+}
+
+test "tui scrolls the focused row into view on resize and prompt" {
+    let rows: Vec<Row> = []
+    for i in 0..20 { rows.push(tui_test_row("ci.yml")) }
+    let state = TuiSelector {}
+    tui_rebuild(mut state, rows)
+    let _ = tui_test_keys(mut state, rows, "jjjjjjjjjjjjjjjjjjjj")
+    let grid = terminal.new_grid(100, 40)
+    tui_draw(mut grid, mut state, rows)
+    assert state.scroll == 0
+    terminal.resize(mut grid, 60, 24)
+    tui_draw(mut grid, mut state, rows)
+    assert state.scroll == 7
+    assert terminal.cell_text(grid, 49, 22) == "q"
+    let _ = tui_test_keys(mut state, rows, "\r")
+    tui_draw(mut grid, mut state, rows)
+    assert state.scroll == 9
+    assert terminal.cell_text(grid, 7, 19) == "a"
+    let _ = tui_test_keys(mut state, rows, "kkkkkkkkkkkkkkkkkkkk")
+    tui_draw(mut grid, mut state, rows)
+    assert state.scroll == 0
+}
+
+test "tui empty list and small terminals remain cancellable" {
+    let rows: Vec<Row> = []
+    let state = TuiSelector {}
+    tui_rebuild(mut state, rows)
+    let grid = terminal.new_grid(80, 24)
+    tui_draw(mut grid, mut state, rows)
+    assert terminal.cell_text(grid, 5, 4) == "✓"
+    terminal.resize(mut grid, 10, 4)
+    tui_draw(mut grid, mut state, rows)
+    assert terminal.cell_text(grid, 1, 0) == "T"
+    assert tui_test_keys(mut state, rows, "ajk \rq") is .Cancel
+}
+
+test "tui ignores commands inside bracketed paste" {
+    let rows: Vec<Row> = [tui_test_row("ci.yml")]
+    let state = TuiSelector {}
+    tui_rebuild(mut state, rows)
+    assert tui_test_keys(mut state, rows, "\x1b[200~aj\rq\x1b[201~") is .Continue
+    assert state.selected.is_empty() && state.focus == 0
+}

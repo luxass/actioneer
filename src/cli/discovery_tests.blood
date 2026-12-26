@@ -1,0 +1,95 @@
+namespace actioneer
+
+// tests/discovery.rs
+test "discovers_yml_and_yaml_under_github_workflows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/.github/workflows"
+        std.sys.Fs.make_dir_all(workflows)?
+        std.sys.write_text("$workflows/ci.yml", "name: CI\n")?
+        std.sys.write_text("$workflows/release.yaml", "name: Release\n")?
+        std.sys.write_text("$workflows/README.md", "nope\n")?
+        let found = resolve_workflow_paths(dir.path(), []).value()?
+        assert found.len() == 2
+        assert found[0].ends_with("ci.yml")
+        assert found[1].ends_with("release.yaml")
+    }
+}
+
+test "returns_empty_when_workflows_dir_missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        assert resolve_workflow_paths(dir.path(), []).value()?.is_empty()
+    }
+}
+
+test "ignores_subdirectories_in_default_workflows_dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/.github/workflows"
+        std.sys.Fs.make_dir_all("$workflows/nested")?
+        std.sys.write_text("$workflows/ci.yml", "name: CI\n")?
+        let found = resolve_workflow_paths(dir.path(), []).value()?
+        assert found.len() == 1
+    }
+}
+
+test "resolve_single_workflow_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/testdata/workflows"
+        std.sys.Fs.make_dir_all(workflows)?
+        std.sys.write_text("$workflows/ci.yml", "name: CI\n")?
+        let found = resolve_workflow_paths(dir.path(), ["$workflows/ci.yml"]).value()?
+        assert found == ["testdata/workflows/ci.yml"]
+    }
+}
+
+test "resolve_flat_workflow_directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/testdata/workflows"
+        std.sys.Fs.make_dir_all(workflows)?
+        std.sys.write_text("$workflows/a.yml", "name: A\n")?
+        std.sys.write_text("$workflows/b.yaml", "name: B\n")?
+        std.sys.Fs.make_dir_all("$workflows/nested")?
+        std.sys.write_text("$workflows/nested/c.yml", "name: C\n")?
+        let found = resolve_workflow_paths(dir.path(), ["testdata/workflows"]).value()?
+        assert found.len() == 2
+        assert found[0] == "testdata/workflows/a.yml"
+        assert found[1] == "testdata/workflows/b.yaml"
+    }
+}
+
+test "resolve_empty_directory_returns_no_files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        std.sys.Fs.make_dir_all("${dir.path()}/empty")?
+        assert resolve_workflow_paths(dir.path(), ["empty"]).value()?.is_empty()
+    }
+}
+
+test "resolve_rejects_non_yaml_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        std.sys.write_text("${dir.path()}/readme.md", "nope\n")?
+        let err = resolve_workflow_paths(dir.path(), ["readme.md"]).error()?
+        assert err == "not a workflow file (expected .yml or .yaml): readme.md"
+    }
+}
+
+test "resolve_rejects_missing_path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let err = resolve_workflow_paths(dir.path(), ["missing.yml"]).error()?
+        assert err == "workflow path not found: missing.yml"
+    }
+}

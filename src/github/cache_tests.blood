@@ -1,0 +1,96 @@
+namespace actioneer
+
+// tests/cache.rs
+test "env_override_used_when_set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/tmp/my-actioneer-cache")
+        assert github_cache_dir() == .Some("/tmp/my-actioneer-cache")
+    }
+}
+
+test "env_override_ignored_when_empty" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "")
+        let from_empty = github_cache_dir()
+        std.sys.Env.Test.unset("ACTIONEER_CACHE")
+        assert from_empty == github_cache_dir()
+    }
+}
+
+test "platform_fallback_ends_with_actioneer" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        let fallback = github_cache_dir()
+        assert fallback.is_some() == std.sys.cache_dir().is_some()
+        if fallback is .Some(dir) {
+            assert dir.ends_with("/actioneer")
+        }
+    }
+}
+
+test "cache_dir_as_ref_path" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/tmp/test-cache")
+        let dir = github_cache_dir()
+        assert dir.is_some()
+        if dir is .Some(path) {
+            let as_ref = std.path.OsPath.from_str(path)
+            assert as_ref.to_str()? == path
+        }
+    }
+}
+
+// src/github/cache.rs
+test "encode_simple_tag" {
+    assert github_cache_ref_name("v4") == "v4"
+    assert github_cache_ref_name("v1.2.3") == "v1.2.3"
+}
+
+test "encode_branch_with_slash" {
+    assert github_cache_ref_name("feature/foo") == "feature%2Ffoo"
+}
+
+priv fn temp_github_ref_path(root: str, owner: str, repo: str, kind: str, git_ref: str) -> str fails { GithubError } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", root)
+        let path = github_ref_cache_path(Config {}, owner, repo, CacheRef { dir: kind.clone(), name: git_ref.clone() })?
+        let .Some(file) = path else { fail GithubError { message: "expected a cache path" } }
+        file
+    }
+}
+
+test "round_trip_entry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = temp_github_ref_path(dir.path(), "actions", "checkout", "tags", "v4")?
+        let entry = GithubCachedRef {
+            sha: "a81bbbf8298c0fa03ea29cdc473d45769f953675", ref_kind: "tag",
+            published_at: .Some("2023-10-16T00:00:00Z"), fetched_at: 1700000000,
+        }
+        github_write_cache(path, entry)?
+        let loaded = github_read_cache<GithubCachedRef>(.Some(path))?
+        assert loaded == .Some(entry)
+    }
+}
+
+test "read_missing_returns_none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = temp_github_ref_path(dir.path(), "no-owner", "no-repo", "tags", "nonexistent")?
+        assert github_read_cache<GithubCachedRef>(.Some(path))?.is_none()
+    }
+}
+
+test "write_creates_parents" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = temp_github_ref_path(dir.path(), "a", "b", "heads", "feature/deep/branch")?
+        let entry = GithubCachedRef { sha: "0000000000000000000000000000000000000000", ref_kind: "branch", fetched_at: 0 }
+        github_write_cache(path, entry)?
+        assert std.sys.Fs.exists(path)?
+    }
+}

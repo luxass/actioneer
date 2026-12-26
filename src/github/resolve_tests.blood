@@ -1,0 +1,243 @@
+namespace actioneer
+
+// tests/github.rs. Seed the Rust layout independently of the cache path builder.
+priv fn seed_github_ref(root: str, owner: str, repo: str, kind: str, git_ref: str, entry: GithubCachedRef)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/github/$owner/$repo/refs/$kind"
+    let encoded = git_ref.replace("/", "%2F")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/$encoded.json", std.json.encode(entry))?
+}
+
+priv fn offline_github_ref(root: str, owner: str, repo: str, git_ref: str) -> ResolvedRef
+    needs { std.sys.Fs } fails { GithubError } {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", root)
+        github_resolve_ref(Config { offline: true }, owner, repo, git_ref)?
+    }
+}
+
+test "cache_hit_tag_returns_cached_sha" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        seed_github_ref(dir.path(), "actions", "checkout", "tags", "v4", GithubCachedRef {
+            sha: "a81bbbf8298c0fa03ea29cdc473d45769f953675", ref_kind: "tag",
+            published_at: .Some("2023-10-16T17:17:35Z"), fetched_at: 1700000000,
+        })?
+        let resolved = offline_github_ref(dir.path(), "actions", "checkout", "v4")?
+        assert resolved.sha == "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        assert resolved.ref_kind == .Tag
+        assert resolved.published_at == .Some("2023-10-16T17:17:35Z")
+    }
+}
+
+test "cache_hit_branch_returns_cached_sha" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        seed_github_ref(dir.path(), "actions", "checkout", "heads", "main", GithubCachedRef {
+            sha: "b4ffde65f46336ab88eb53be808477a3936bae11", ref_kind: "branch", fetched_at: 1700000000,
+        })?
+        let resolved = offline_github_ref(dir.path(), "actions", "checkout", "main")?
+        assert resolved.sha == "b4ffde65f46336ab88eb53be808477a3936bae11"
+        assert resolved.ref_kind == .Branch
+        assert resolved.published_at.is_none()
+    }
+}
+
+test "cache_hit_branch_with_slash_in_name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        seed_github_ref(dir.path(), "myorg", "myrepo", "heads", "feature/cool-thing", GithubCachedRef {
+            sha: "deadbeefdeadbeefdeadbeefdeadbeef12345678", ref_kind: "branch", fetched_at: 1700000000,
+        })?
+        let resolved = offline_github_ref(dir.path(), "myorg", "myrepo", "feature/cool-thing")?
+        assert resolved.sha == "deadbeefdeadbeefdeadbeefdeadbeef12345678"
+        assert resolved.ref_kind == .Branch
+    }
+}
+
+test "full_sha_returns_immediately_without_cache_or_network" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        let resolved = offline_github_ref(dir.path(), "actions", "checkout", sha)?
+        assert resolved.sha == sha
+        assert resolved.ref_kind == .Sha
+        assert resolved.published_at.is_none()
+    }
+}
+
+test "offline_cache_miss_returns_error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let result = try offline_github_ref(dir.path(), "actions", "checkout", "v4")
+        assert result.err().map { move e => e.message } == .Some(github_offline_error().message)
+    }
+}
+
+test "offline_error_display" {
+    assert github_offline_error().message == "offline mode: no cached response available"
+}
+
+test "no_cache_mode_does_not_write_to_cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("ACTIONEER_CACHE", dir.path())
+            let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+            assert resolve_ref(Config { no_cache: true }, "actions", "checkout", sha).is_ok()
+            assert !std.sys.Fs.exists(dir.join("github")?)?
+        }
+    }
+}
+
+test "resolve_full_sha_is_ref_kind_sha" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let resolved = offline_github_ref(dir.path(), "x", "y", "0000000000000000000000000000000000000000")?
+        assert resolved.ref_kind == .Sha
+    }
+}
+
+test "ref_kind_display" {
+    assert github_ref_kind_display(.Tag) == "tag"
+    assert github_ref_kind_display(.Branch) == "branch"
+    assert github_ref_kind_display(.Sha) == "sha"
+}
+
+test "resolved_ref_equality" {
+    let a = ResolvedRef {
+        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ref_kind: .Tag,
+        published_at: .Some("2024-01-01T00:00:00Z"),
+    }
+    let b = a.clone()
+    assert a == b
+}
+
+test "cache_entry_ref_kind_tag" {
+    let entry = GithubCachedRef { sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ref_kind: "tag", fetched_at: 0 }
+    assert github_cached_ref_kind(entry) == .Tag
+}
+
+test "cache_entry_ref_kind_branch" {
+    let entry = GithubCachedRef { sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ref_kind: "branch", fetched_at: 0 }
+    assert github_cached_ref_kind(entry) == .Branch
+}
+
+test "cache_entry_ref_kind_sha" {
+    let entry = GithubCachedRef { sha: "cccccccccccccccccccccccccccccccccccccccc", ref_kind: "sha", fetched_at: 0 }
+    assert github_cached_ref_kind(entry) == .Sha
+}
+
+test "error_not_found_display" {
+    let result = try github_response_body("{}\n404", "actions/checkout@v99")
+    assert result.err().map { move e => e.message } == .Some("actions/checkout@v99: ref not found on GitHub")
+}
+
+test "error_rate_limited_display" {
+    let result = try github_response_body("{}\n429", "actions/checkout")
+    assert result.err().map { move e => e.message } == .Some("GitHub API rate limit exceeded")
+}
+
+test "error_http_with_message_display" {
+    let error = github_http_error("500", "internal server error")
+    assert error.message == "GitHub API error (HTTP 500): internal server error"
+}
+
+test "error_http_without_message_display" {
+    let error = github_http_error("503", "")
+    assert error.message == "GitHub API error (HTTP 503)"
+}
+
+priv fn github_ref_fixture(name: str) -> GithubRefResponse
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<GithubRefResponse>(std.sys.Fs.read_text("testdata/github/$name")?)?
+}
+
+test "fixture_git_ref_tag_lightweight_sha" {
+    provide { std.sys.Host } {
+        let resp = github_ref_fixture("git_ref_tag_lightweight.json")?
+        assert resp.object.sha == "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        assert resp.object.r#type == "commit"
+    }
+}
+
+test "fixture_git_ref_tag_annotated_type" {
+    provide { std.sys.Host } {
+        let resp = github_ref_fixture("git_ref_tag_annotated.json")?
+        assert resp.object.r#type == "tag"
+    }
+}
+
+test "fixture_git_tag_annotated_deref_commit_sha" {
+    provide { std.sys.Host } {
+        let resp = github_ref_fixture("git_tag_annotated_deref.json")?
+        assert resp.object.sha == "deadbeefdeadbeefdeadbeefdeadbeef12345678"
+    }
+}
+
+test "fixture_git_ref_branch_main_sha" {
+    provide { std.sys.Host } {
+        let resp = github_ref_fixture("git_ref_branch_main.json")?
+        assert resp.object.sha == "b4ffde65f46336ab88eb53be808477a3936bae11"
+    }
+}
+
+test "fixture_release_published_at" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("testdata/github/release_v4.json")?
+        let resp = std.json.decode<GithubReleaseItem>(text)?
+        assert resp.published_at == .Some("2023-10-16T17:17:35Z")
+    }
+}
+
+test "list_releases_offline_cache_hit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let releases_dir = dir.join("github/actions/checkout/releases")?
+        std.sys.Fs.make_dir_all(releases_dir)?
+        let index = GithubReleasesIndex { fetched_at: 1700000000, releases: [
+            Release { tag_name: "v4.2.0", published_at: "2021-06-01T00:00:00Z", prerelease: false },
+        ] }
+        std.sys.write_text("$releases_dir/index.json", std.json.encode(index))?
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("ACTIONEER_CACHE", dir.path())
+            let releases = github_list_releases(Config { offline: true }, "actions", "checkout")?
+            assert releases.len() == 1
+            assert releases[0].tag_name == "v4.2.0"
+        }
+    }
+}
+
+@skip("requires gh CLI logged in")
+test "gh_auth_token_used_when_env_unset" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("gh")
+        cmd.args = ["auth", "status"]
+        let status = try std.sys.Process.run_status(cmd)
+        let exit = status.ok().map { move output => output.status }
+        if exit != .Some(.Code(0)) { return }
+        if !(std.sys.Env.var("GITHUB_TOKEN") ?? "").trim().is_empty() { return }
+        assert !github_token().is_empty()
+    }
+}
+
+@skip("requires live network access")
+test "live_resolve_actions_checkout_v4" {
+    provide { std.sys.Host } {
+        let resolved = github_resolve_ref(Config { no_cache: true }, "actions", "checkout", "v4")?
+        assert resolved.sha.len() == 40
+        for i in 0..resolved.sha.len() {
+            assert std.text.is_ascii_hexdigit(resolved.sha.byte(i))
+        }
+        assert resolved.ref_kind == .Tag
+    }
+}

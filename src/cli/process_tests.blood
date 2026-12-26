@@ -1,0 +1,40 @@
+namespace actioneer
+
+// tests/cli_process.rs. Build the binary with `blood build -o actioneer` first.
+priv fn run_cli_process(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError } {
+    let binary = if std.os.target() is .Windows { "actioneer.exe" } else { "actioneer" }
+    let command = std.sys.command(std.path.join(std.sys.cwd()?, binary))
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    command.args = args.clone()
+    command.cwd = dir.path()
+    command.timeout_ns = 10000000000
+    let result = std.sys.Process.run_status(command)?
+    assert result.status == .Code(0)
+    assert result.stderr.is_empty()
+    result.stdout
+}
+
+test "update_dry_run_uses_non_interactive_apply_path" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let stdout = run_cli_process(["update", "--dry-run"])?
+        assert stdout.contains("Dry run — no files modified.")
+        assert stdout.contains("No updates to apply.")
+    }
+}
+
+test "update_apply_uses_non_interactive_apply_path" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let stdout = run_cli_process(["update", "--apply"])?
+        assert stdout.contains("No updates to apply.")
+        assert !stdout.contains("Dry run — no files modified.")
+    }
+}
+
+test "update_plain_mode_remains_non_interactive" {
+    provide { std.sys.Host, std.sys.FsSys } {
+        let stdout = run_cli_process(["update", "--mode", "plain"])?
+        assert stdout.contains("No updates planned.")
+        assert stdout.contains("Scanned 0 workflow(s), 0 reference(s).")
+    }
+}

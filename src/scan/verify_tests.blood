@@ -1,0 +1,51 @@
+namespace actioneer
+
+priv fn example_row() -> Row {
+    let reference = ActionReference {
+        raw: "example/tool@v1", kind: .Action, pin_kind: .Tag, job_id: "ci", step_index: .Some(0), line: .Some(4)
+    }
+    let plan = Plan {
+        from_ref: "v1", to_ref: "v1.1.0", from_version: .Some("v1"), to_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        to_comment: .None, reason: .SemverBump { level: .Minor }
+    }
+    update_row("ci.yml", reference, plan, Config { pin: .Tag })
+}
+
+test "selection applies only verified lines and preserves CRLF and final newline state" {
+    provide { std.sys.MemFs } {
+        let rows: Vec<Row> = [example_row()]
+        for ending in ["", "\r\n"] {
+            let text = "jobs:\r\n  ci:\r\n    steps:\r\n      - uses: 'example/tool@v1'$ending"
+            std.sys.write_text("ci.yml", text)?
+            let skipped = apply_updates(rows, [], Config { pin: .Tag })
+            assert skipped.applied.is_empty()
+            assert std.sys.Fs.read_text("ci.yml")? == text
+            let result = apply_updates(rows, [0], Config { pin: .Tag })
+            assert result.applied.len() == 1
+            let updated = text.replace("@v1", "@v1.1.0")
+            assert std.sys.Fs.read_text("ci.yml")? == updated
+            let stale = apply_updates(rows, [0], Config { pin: .Tag })
+            assert stale.failures.len() == 1
+            assert stale.applied.is_empty()
+            assert std.sys.Fs.read_text("ci.yml")? == updated
+        }
+    }
+}
+
+test "a matching line in a script is not a workflow step" {
+    provide { std.sys.MemFs } {
+        let source = "jobs:\n  ci:\n    run: |\n      - uses: example/tool@v1\n"
+        std.sys.write_text("ci.yml", source)?
+        let result = apply_updates([example_row()], [0], Config { pin: .Tag })
+        assert result.failures.len() == 1
+        assert std.sys.Fs.read_text("ci.yml")? == source
+    }
+}
+
+test "apply reports missing workflow without claiming success" {
+    provide { std.sys.MemFs } {
+        let result = apply_updates([example_row()], [0], Config {})
+        assert result.failures.len() == 1
+        assert result.applied.is_empty()
+    }
+}

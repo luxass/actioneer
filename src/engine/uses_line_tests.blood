@@ -1,0 +1,24 @@
+namespace actioneer
+
+// src/engine/uses_line.rs
+test "split_unquoted_with_comment" {
+    let line = "        uses: actions/checkout@v4 # v4.2.0"
+    let .Some(parts) = engine_match_uses(line, "actions/checkout@v4") else { assert false; return }
+    assert line[0..parts.start] == "        uses: "
+    assert line[parts.start..parts.end] == "actions/checkout@v4"
+    assert engine_line_comment(line, parts) == .Some("v4.2.0")
+    assert line[parts.end..line.len()] == " # v4.2.0"
+}
+
+test "join_preserves_indent_and_comment" {
+    let line = "      - uses: actions/checkout@v4 # v4"
+    let rebuilt = rewrite_uses(line, "actions/checkout@v4", "actions/checkout@v4.2.0", .Some("v4.2.0"))
+    assert rebuilt == .Some("      - uses: actions/checkout@v4.2.0 # v4.2.0")
+}
+
+test "split_sha_with_tag_comment" {
+    let line = "        uses: actions/checkout@aaaa # v6.0.3"
+    let .Some(parts) = engine_match_uses(line, "actions/checkout@aaaa") else { assert false; return }
+    assert line[parts.start..parts.end] == "actions/checkout@aaaa"
+    assert engine_line_comment(line, parts) == .Some("v6.0.3")
+}

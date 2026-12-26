@@ -1,0 +1,32 @@
+namespace actioneer
+
+// src/scan/display.rs
+test "sha_pin_shows_version_and_short_sha" {
+    let reference = checkout_reference(.FullSha, "df4cb1c069e1874edd31b4311f1884172cec0e10", .Some("v6.0.3"))
+    let plan = Plan {
+        from_ref: "df4cb1c069e1874edd31b4311f1884172cec0e10", to_ref: "9c091bb21b7c8f2f3e4d5a6b7c8d9e0f1a2b3c4d",
+        from_version: .Some("v6.0.3"), to_sha: "9c091bb21b7c8f2f3e4d5a6b7c8d9e0f1a2b3c4d",
+        to_comment: .Some("v6.0.4"), reason: .SemverBump { level: .Minor }
+    }
+    let row = update_row(".github/workflows/ci.yml", reference, plan, Config { pin: .Sha })
+    assert row.from_label == "v6.0.3 (df4cb1c069e…)"
+    assert row.to_label == "v6.0.4 (9c091bb21b7…)"
+}
+
+test "tag_pin_shows_tags_only" {
+    let reference = checkout_reference(.Tag, "v4.1.0", .None)
+    let row = update_row(".github/workflows/ci.yml", reference, scan_tag_plan("v4.1.0"), Config { pin: .Tag })
+    assert row.from_label == "v4.1.0"
+    assert row.to_label == "v4.2.0"
+}
+
+test "branch_shows_branch_name_only" {
+    let reference = checkout_reference(.Branch, "main", .None)
+    let plan = Plan {
+        from_ref: "main", to_ref: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", from_version: .None,
+        to_sha: "cccccccccccccccccccccccccccccccccccccccc", to_comment: .Some("v1.0.0"),
+        reason: .SemverBump { level: .Minor }
+    }
+    let row = update_row(".github/workflows/ci.yml", reference, plan, Config {})
+    assert row.from_label == "main"
+}

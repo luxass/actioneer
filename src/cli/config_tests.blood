@@ -138,6 +138,10 @@ test "parse_pin_mode_valid" {
     assert cfg.pin == .Sha
     cli_setting(mut cfg, toml.Entry { key: "pin", value: .Str("tag") }).value()?
     assert cfg.pin == .Tag
+    cli_setting(mut cfg, toml.Entry { key: "pin", value: .Str("auto") }).value()?
+    assert cfg.pin == .Auto
+    let defaults = Config {}
+    assert defaults.pin == .Sha
 }
 
 test "parse_pin_mode_invalid" {

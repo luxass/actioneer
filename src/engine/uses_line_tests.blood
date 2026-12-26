@@ -48,6 +48,14 @@ test "join_preserves_indent_and_comment" {
     assert rebuilt == .Some("      - uses: actions/checkout@v4.2.0 # v4.2.0")
 }
 
+test "rewrite preserves comment spacing and fills an empty hash in place" {
+    let quoted = "  - uses: \"o/r@v1\"\t #\t  v1  note 🚀  \r\n"
+    assert rewrite_uses(quoted, "o/r@v1", "o/r@v2.0.0", .Some("v2.0.0  note 🚀")) == .Some(quoted.replace("v1", "v2.0.0"))
+    assert rewrite_uses("uses: o/r@v1   #  \t", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("uses: o/r@v2   # v2  \t")
+    assert rewrite_uses("uses: o/r@v1   #  \t", "o/r@v1", "o/r@v2", .None) == .Some("uses: o/r@v2   #  \t")
+    assert rewrite_uses("uses: o/r@v1  #v1", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("uses: o/r@v2  #v2")
+}
+
 test "split_sha_with_tag_comment" {
     let line = "        uses: actions/checkout@aaaa # v6.0.3"
     let .Some(parts) = engine_match_uses(line, "actions/checkout@aaaa") else { assert false; return }

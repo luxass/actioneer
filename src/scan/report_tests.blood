@@ -19,6 +19,12 @@ test "sha_pin_shows_version_and_short_sha" {
     assert row.to_label == "v6.0.4 (9c091bb21b7…)"
 }
 
+test "action manifests keep their directories in labels" {
+    assert workflow_label(".github/actions/lint/action.yml") == ".github/actions/lint/action.yml"
+    assert workflow_label("tools/build/action.yml") == "tools/build/action.yml"
+    assert workflow_label(".github/workflows/test.yml") == "test.yml"
+}
+
 test "tag_pin_shows_tags_only" {
     let reference = checkout_reference(.Tag, "v4.1.0", .None)
     let row = update_row(".github/workflows/ci.yml", reference, scan_tag_plan("v4.1.0"), Config { pin: .Tag })

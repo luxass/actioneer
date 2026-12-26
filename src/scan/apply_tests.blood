@@ -94,6 +94,45 @@ priv fn apply_all_tags(rows: Vec<Row>, dry_run: bool) -> ApplyReport needs { std
     apply_updates(rows, selected, Config { pin: .Tag, dry_run })
 }
 
+test "target_comment changes only the leading version and retains notes" {
+    let reference = engine_reference("actions/checkout@v4.1.0", "build", .None)
+    let plan = checkout_tag_plan()
+    assert target_comment(reference, plan).is_none()
+    reference.line_comment = .Some("keep this note")
+    assert target_comment(reference, plan).is_none()
+    reference.line_comment = .Some("v4.1.0-rc.1  build only")
+    assert target_comment(reference, plan) == .Some("v4.2.0  build only")
+    reference.line_comment = .Some("v4.1\tbuild only")
+    assert target_comment(reference, plan) == .Some("v4.2.0\tbuild only")
+    reference.line_comment = .Some("v4.2.0  unchanged")
+    assert target_comment(reference, plan).is_none()
+    plan.to_comment = .Some("v4.2.0")
+    plan.to_ref = plan.to_sha.clone()
+    reference.line_comment = .Some("1234 is an issue ID")
+    assert target_comment(reference, plan) == .Some("v4.2.0 1234 is an issue ID")
+    reference.line_comment = .Some("1.2.3   keep 🚀")
+    assert target_comment(reference, plan) == .Some("v4.2.0   keep 🚀")
+    reference.line_comment = .None
+    assert target_comment(reference, plan) == .Some("v4.2.0")
+}
+
+test "apply preserves composite notes and comment spacing for each planned style" {
+    provide { std.sys.MemFs } {
+        let source = "runs:\r\n  using: composite\r\n  steps:\r\n    - uses: 'org/lib@v4.1.0'    # keep this note\r\n    - uses: org/lib@v4.1.0  #  v4.1.0   keep 🚀  \r\n    - uses: org/lib@v4.1.0 # test only"
+        std.sys.write_text("action.yml", source)?
+        let rows = tag_bump_rows("action.yml", source)?
+        assert rows.len() == 3
+        let sha = rows[0].plan.to_sha.clone()
+        rows[0].plan.to_ref = sha.clone()
+        rows[0].plan.to_comment = .Some("v4.2.0")
+        let result = apply_all_tags(rows, false)
+        assert result.failures.is_empty()
+        assert result.applied.len() == 3
+        let expected = "runs:\r\n  using: composite\r\n  steps:\r\n    - uses: 'org/lib@$sha'    # v4.2.0 keep this note\r\n    - uses: org/lib@v4.2.0  #  v4.2.0   keep 🚀  \r\n    - uses: org/lib@v4.2.0 # test only"
+        assert std.sys.Fs.read_text("action.yml")? == expected
+    }
+}
+
 test "apply_rejects_stale_lines_and_comments_but_writes_valid_targets" {
     provide { std.sys.MemFs } {
         let scanned = """

@@ -27,6 +27,9 @@ test "unsafe_paths_fail_before_cache_lookup" {
             assert resolve_ref(config, "owner", name, std.text.repeat("a", 40)).err().get()? == invalid
             let releases = try github_list_releases(config, "owner", name)
             assert releases.err().get()?.message == invalid
+            let tags = try github_list_tags(config, "owner", name)
+            let error = tags.err().get()?
+            assert error.kind == .Invalid && error.message == invalid
         }
         for pin in ["../main", "..\\main", "C:main", "", "a//b", "./v1", "main/", "a\nb"] {
             assert resolve_ref(config, "o", "r", pin).err() == .Some("invalid GitHub data: unsafe ref path")

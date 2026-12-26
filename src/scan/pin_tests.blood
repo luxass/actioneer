@@ -2,7 +2,11 @@ namespace actioneer
 
 // src/scan/pin.rs
 test "classify_major_only_and_full_semver" {
-    assert scan_major("v4") == .Some(4)
+    assert version_line("v4") == .Some(VersionLine { major: 4 })
+    assert version_line("v4.1") == .Some(VersionLine { major: 4, minor: .Some(1) })
+    for tag in ["v4.", "v4.1.0-rc.2", "4.1.0", "v4.1.2.3", "vnext"] {
+        assert version_line(tag).is_none() && scan_stable_version(tag).is_none()
+    }
     assert scan_stable_version("v4.2.0") == .Some(semver.Version.new(4, 2, 0))
 }
 
@@ -28,6 +32,6 @@ test "would_change_normalizes_major_only_tag" {
     assert change.to_ref == planned.to_ref
     let row = update_row(".github/workflows/ci.yml", reference, planned, config)
     let lines: Vec<str> = ["", "", "", "", "", "", "", "", "", "      - uses: actions/checkout@v4"]
-    assert patch_line(mut lines, row, config)
+    assert patch_line(mut lines, row)
     assert lines[9] == "      - uses: actions/checkout@v4.2.0"
 }

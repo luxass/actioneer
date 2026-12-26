@@ -1,0 +1,116 @@
+namespace actioneer
+
+@derive(Copy, Eq)
+priv enum GithubFailure { Offline, RateLimited, NotFound, Http, CacheRead, CacheWrite, Invalid, Transport }
+
+priv struct GithubError {
+    kind: GithubFailure = .Invalid
+    message: str
+}
+
+priv fn github_invalid_data(reason: str) -> GithubError {
+    GithubError { message: "invalid GitHub data: $reason" }
+}
+
+@derive(std.Json, std.Eq)
+priv struct GithubCachedRef {
+    sha: str
+    ref_kind: str
+    published_at: Option<str> = .None
+    fetched_at: u64
+}
+
+@derive(std.Json)
+priv struct GithubReleasesIndex {
+    releases: Vec<Release>
+    fetched_at: u64
+}
+
+@derive(std.Json)
+priv struct GithubTagsIndex {
+    tags: Map<str, str>
+    fetched_at: u64
+}
+
+@derive(std.Json)
+priv struct GithubTagItem {
+    name: str
+    commit: GithubCommitResponse
+}
+
+@derive(std.Json)
+priv struct GithubReleaseItem {
+    tag_name: str
+    published_at: Option<str> = .None
+    prerelease: bool
+}
+
+@derive(std.Json)
+priv struct GithubObject {
+    sha: str
+    r#type: str
+}
+
+@derive(std.Json)
+priv struct GithubRefResponse {
+    object: GithubObject
+}
+
+@derive(std.Json)
+priv struct GithubCommitResponse {
+    sha: str
+}
+
+priv fn github_ref_kind(git_ref: str) -> RefKind {
+    match engine_pin_kind(git_ref) {
+        .ShortSha | .FullSha => .Sha,
+        .Tag => .Tag,
+        .Branch | .Unpinned => .Branch,
+    }
+}
+
+priv fn github_ref_namespace(kind: RefKind) -> str {
+    match kind { .Tag => "tags", .Branch => "heads", .Sha => "commits" }
+}
+
+priv fn github_full_sha(value: str) -> bool {
+    engine_pin_kind(value) == .FullSha
+}
+
+priv fn github_validate_sha(sha: str, prefix: Option<str> = .None) fails { GithubError } {
+    if !github_full_sha(sha) { fail github_invalid_data("expected a 40-digit hexadecimal SHA") }
+    if prefix is .Some(pin) && (pin.len() > sha.len() || !std.text.eq_ignore_ascii_case(sha[..pin.len()], pin)) {
+        fail github_invalid_data("commit SHA does not match the requested prefix")
+    }
+}
+
+priv fn github_validate_repository(owner: str, repo: str) fails { GithubError } {
+    if !github_repository_part(owner) || !github_repository_part(repo) {
+        fail github_invalid_data("unsafe owner or repository name")
+    }
+}
+
+priv fn github_repository_part(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn github_encoded_ref(git_ref: str) -> str fails { GithubError } {
+    if git_ref.is_empty() || git_ref.contains("\\") || git_ref.contains(":") {
+        fail github_invalid_data("unsafe ref path")
+    }
+    for i in 0..git_ref.len() {
+        if git_ref.byte(i) < 32 || git_ref.byte(i) == 127 { fail github_invalid_data("unsafe ref path") }
+    }
+    let encoded = ""
+    for part in git_ref.split("/") {
+        if part.is_empty() || part == "." || part == ".." { fail github_invalid_data("unsafe ref path") }
+        if !encoded.is_empty() { encoded.push("/") }
+        std.url.encode_component(mut encoded, part)
+    }
+    encoded
+}

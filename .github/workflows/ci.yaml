@@ -19,43 +19,55 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-    env:
-      CARGO_TERM_COLOR: always
-    defaults:
-      run:
-        shell: bash
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-          - windows-latest
-
+        include:
+          - os: ubuntu-24.04
+            host: linux-x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - os: macos-15
+            host: macos-arm64
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
     steps:
-      - name: checkout
+      - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
 
-      - name: setup rust
-        uses: oxc-project/setup-rust@4dc431aba28c370e3e1d46d888304ed8fa0b8682 # v1.0.19
-        with:
-          save-cache: ${{ github.ref_name == 'main' }}
-          components: clippy rustfmt
-          tools: just
+      - name: Set up Blood 0.0.23
+        env:
+          HOST: ${{ matrix.host }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive="blood-0.0.23-$HOST.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.23/$archive" -o "$archive"
+          echo "$SHA256  $archive" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
 
-      - name: fmt
-        run: just fmt-check
+      - name: Check Blood source and dependencies
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
 
-      - name: lint
-        run: just lint
+      - name: Build Actioneer for the process tests
+        run: blood build -o actioneer
 
-      - name: docs
-        run: just doc-check
-
-      - name: build
-        run: just build
-
-      - name: test
-        run: just test
+      - name: Run the Blood tests
+        shell: bash
+        run: |
+          # Keep the full log and surface the failing test and assertion in the PR checks.
+          blood test --engine native --no-color 2>&1 | awk '
+            { print }
+            /^actioneer\..* \(depth / { name = $0; sub(/ \(depth .*/, "", name) }
+            /^  fail cases=|^refused / {
+              message = name " " $0
+              gsub(/%/, "%25", message)
+              print "::error::" message
+            }
+          '

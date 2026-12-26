@@ -1,0 +1,38 @@
+namespace actioneer
+
+priv fn scan_audit_pin(config: Config, reference: ActionReference, pin: WrittenPin, mut report: Assessment) {
+    if reference.pin_kind == .Branch {
+        if config.skip_branches {
+            report.issues.push(.SkippedBranch)
+            report.blocked = true
+        } else {
+            report.issues.push(.MutableBranch)
+        }
+    }
+    if reference.pin_kind == .ShortSha { report.issues.push(.ShortSha) }
+    if config.pin == .Sha && reference.pin_kind != .FullSha { report.issues.push(.NotShaPinned) }
+    if reference.pin_kind == .Tag && pin.version is .Floating(VersionLine { minor: .None, .. }) {
+        report.issues.push(.FloatingMajorPin { pin: pin.tag.clone() })
+    }
+}
+
+// A mismatch can only be repaired by the exact commented release, not a bump.
+priv fn scan_provenance(config: Config, mut source: ScanRepo, pin: WrittenPin, mut report: Assessment) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    if !(pin.version is .Exact(_)) {
+        if !report.current.sha.is_empty() {
+            report.issues.push(.ShaProvenanceUnverifiable { sha: report.current.sha.clone() })
+        }
+        return false
+    }
+    let expected = scan_resolve(config, mut source, pin.tag) catch {
+        LookupFailure { message, .. } => {
+            unresolved(mut report, "failed to resolve SHA provenance comment $message")
+            return false
+        },
+        _ => ?,
+    }
+    if report.current.sha.is_empty() || std.text.eq_ignore_ascii_case(report.current.sha, expected.sha) { return false }
+    report.issues.push(.ShaCommentMismatch { comment: pin.tag.clone(), expected_sha: expected.sha.clone() })
+    true
+}

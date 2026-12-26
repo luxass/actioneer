@@ -1,0 +1,82 @@
+namespace actioneer
+
+@derive(Copy)
+priv struct RepositoryRow {
+    position: u64
+    file: u64
+    reference: u64
+}
+
+// A skipped branch must not choose the spelling used for later cache and API lookups.
+priv fn repository_key(config: Config, reference: ActionReference) -> Option<str> {
+    if !is_primary(reference) || (config.skip_branches && reference.pin_kind == .Branch) { return .None }
+    let .Some(owner) = reference.owner else { return .None }
+    let .Some(repo) = reference.repo else { return .None }
+    if (reference.git_ref ?? "").is_empty() { return .None }
+    .Some(std.text.ascii_lower_str("$owner/$repo"))
+}
+
+priv fn assess_repository_rows(config: Config, documents: Map<str, Workflow>, rows: Vec<RepositoryRow>, auth: GithubAuth)
+    -> Result<Vec<(u64, Assessment)>, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let workflows = documents.values_view()
+    let first = workflows[rows[0].file].references[rows[0].reference]
+    let source = ScanRepo { auth, owner: first.owner.clone() ?? "", repo: first.repo.clone() ?? "" }
+    let catalog = ReleaseCatalog {}
+    let results: Vec<(u64, Assessment)> = Vec.with_capacity(rows.len())
+    for row in rows {
+        if std.tasks.scope_cancelled() { return .Err("repository scan cancelled") }
+        let reference = workflows[row.file].references[row.reference]
+        let assessment = assess_cached(config, reference, mut source, mut catalog) catch {
+            GithubError { message, .. } => return .Err("${documents.keys_view()[row.file]}: $message"),
+        }
+        results.push((row.position, move assessment))
+    }
+    .Ok(move results)
+}
+
+priv fn assess_online_repository(config: Config, documents: Map<str, Workflow>, rows: Vec<RepositoryRow>, env: std.sys.EnvMap, auth: GithubAuth)
+    -> Result<Vec<(u64, Assessment)>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { std.sys.Env.Fixed(env.clone()) } { assess_repository_rows(config, documents, rows, auth) }
+}
+
+priv fn run_repository_workers(config: Config, documents: Map<str, Workflow>, groups: [Vec<RepositoryRow>]) -> Result<Vec<Vec<(u64, Assessment)>>, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let token = std.sync.Mutex.new<Option<str>>(.None)
+    defer { let _ = std.sync.Mutex.into_inner(move token) }
+    let auth = GithubAuth.Shared(token)
+    if config.offline || groups.len() < 2 {
+        let results: Vec<Vec<(u64, Assessment)>> = []
+        for rows in groups { results.push(assess_repository_rows(config, documents, rows, auth)?) }
+        return .Ok(move results)
+    }
+    // Env is not shareable. Workers see the caller's cache and token settings, including overlays.
+    let env = std.sys.Env.snapshot()
+    // all_n stops dispatch and cancels siblings on the first fatal lookup error.
+    std.tasks.all_n(groups.len(), 4) { i => assess_online_repository(config, documents, groups[i], env, auth) }
+}
+
+/// One slot per reference. Local, skipped and incomplete references need no repository worker.
+priv fn resolve_repositories(config: Config, paths: Vec<str>, documents: Map<str, Workflow>) -> Result<Vec<Option<Assessment>>, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let groups: Map<str, Vec<RepositoryRow>> = Map.new()
+    let results: Vec<Option<Assessment>> = []
+    let workflows = documents.values_view()
+    for path in paths {
+        let .Some(file) = documents.index_of_opt(path) else { continue }
+        for j in 0..workflows[file].references.len() {
+            if repository_key(config, workflows[file].references[j]) is .Some(key) {
+                groups.push_entry(move key, RepositoryRow { position: results.len(), file, reference: j })
+            }
+            results.push(.None)
+        }
+    }
+    let batches = run_repository_workers(config, documents, groups.values_view())?
+    for batch in move batches {
+        for item in move batch {
+            let (position, assessment) = item
+            results[position] = .Some(move assessment)
+        }
+    }
+    .Ok(move results)
+}

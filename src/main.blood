@@ -1,0 +1,91 @@
+namespace actioneer
+
+priv fn output(text: str, json: bool) -> Result<(), str> needs { std.sys.Stdio } {
+    let value = if json { "${std.json.format_pretty(text) ?? text.clone()}\n" } else { text.clone() }
+    std.sys.Stdio.write_out(value) catch { std.sys.IoError { .. } => return .Err("cannot write stdout") }
+    .Ok(())
+}
+
+priv fn run_actioneer() -> Result<u8, str> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let args = match cli_parse_args(std.os.args()) {
+        .Ok(parsed) => parsed,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("error: $message")
+            return .Ok(2)
+        },
+    }
+    let invocation = configure_cli(args)?
+    if invocation.command == "version" {
+        output("actioneer 0.2.0\n", false)?
+        return .Ok(0)
+    }
+    if invocation.command == "help" {
+        output("""
+            Audit and update GitHub Actions workflow pins
+
+            Usage: actioneer [audit|update|version] [OPTIONS] [PATH...]
+
+            Audit workflow and composite action pins or select updates interactively.
+
+            Options:
+              --mode plain|json
+              --pin sha|tag|auto
+              --update major|minor|patch
+              --min-release-age DURATION  e.g. 7d, 4h or 30m
+              --skip-branches
+              --offline
+              --no-cache
+              --apply
+              --dry-run
+              -h, --help
+              -V, --version
+
+            """, false)?
+        return .Ok(0)
+    }
+    let config = invocation.config
+    let json = config.mode == .Some(.Json)
+    let interactive = invocation.command == "update" && config.mode.is_none() && !config.apply && !config.dry_run
+    if interactive && (!std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1)) {
+        return .Err("interactive update requires a terminal. Use --mode plain or --mode json to print the plan.")
+    }
+    if interactive {
+        let .Some(update) = interactive_update(invocation)? else { return .Ok(0) }
+        let report = apply_updates(update.scan.rows, update.selected, config)
+        output(apply_text(report), false)?
+        return .Ok(if report.failures.is_empty() { 0 } else { 1 })
+    }
+    let scan = scan_workspace(invocation)?
+    if invocation.command == "audit" {
+        output(if json { std.json.encode(scan.audit) } else { audit_text(scan.audit) }, json)?
+        return .Ok(if scan.audit.stats.issues > 0 { 1 } else { 0 })
+    }
+    let incomplete = scan.unresolved > 0
+    if incomplete {
+        std.sys.Stdio.eprintln("error: incomplete scan (${scan.unresolved} unresolved). ${scan.first_failure}. Run actioneer audit for details.")
+        if config.apply && !config.dry_run { return .Err("cannot apply an incomplete scan. No files modified.") }
+    }
+    if !config.apply && !config.dry_run {
+        output(if json { plan_json(scan.rows) } else { plan_text(scan, config) }, json)?
+        return .Ok(if incomplete { 1 } else { 0 })
+    }
+    let selected = [i for i in 0..scan.rows.len()]
+    let report = apply_updates(scan.rows, selected, config)
+    output(if json { std.json.encode(report) } else { apply_text(report) }, json)?
+    .Ok(if !incomplete && report.failures.is_empty() { 0 } else { 1 })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        match run_actioneer() {
+            .Ok(code) => code,
+            .Err(message) => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,79 @@
+namespace actioneer
+
+// A scan shares successes and failures even when the disk cache is disabled.
+priv struct ScanRepo {
+    auth: GithubAuth = .Direct
+    owner: str
+    repo: str
+    resolved: Map<str, ResolvedRef> = Map.new()
+    failures: Map<str, LookupFailure> = Map.new()
+    tags: Map<str, str> = Map.new()
+    versions: Map<str, Option<semver.Version>> = Map.new()
+}
+
+// Only lookup failures become findings. A rate limit ends the entire scan.
+priv struct LookupFailure {
+    message: str
+    unavailable: bool = false
+}
+
+priv fn scan_lookup_error(operation: str, error: GithubError) -> LookupFailure fails { GithubError } {
+    // Do not include HTTP response bodies, cache paths or credentials in reports.
+    let reason = match error.kind {
+        .RateLimited => fail error.clone(),
+        .Offline => "offline cache miss",
+        .NotFound => "not found on GitHub",
+        .Http => "GitHub API request failed",
+        .CacheRead => "cache read failed",
+        .CacheWrite => "cache write failed",
+        .Invalid => "invalid cached or GitHub response",
+        .Transport => "GitHub transport failed",
+    }
+    LookupFailure { message: "$operation: $reason", unavailable: error.kind == .Offline || error.kind == .NotFound }
+}
+
+priv fn scan_resolve(config: Config, mut source: ScanRepo, pin: str) -> ResolvedRef
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError, LookupFailure } {
+    if source.resolved.lookup(pin) is .Some(hit) { return hit }
+    if source.failures.lookup(pin) is .Some(error) { fail error }
+    let value = github_resolve_ref_with_tags(config, source.owner, source.repo, pin, source.tags, source.auth) catch {
+        cause => {
+            let error = scan_lookup_error("ref ${std.json.encode(pin)}", cause)?
+            source.failures.insert(pin.clone(), error.clone())
+            fail error
+        },
+    }
+    source.resolved.insert(pin.clone(), value.clone())
+    value
+}
+
+priv enum CatalogState { Pending, Loaded, Failed(str) }
+
+priv fn load_releases(config: Config, mut source: ScanRepo, mut catalog: ReleaseCatalog)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError, LookupFailure } {
+    match catalog.state {
+        .Loaded => return,
+        .Failed(message) => fail LookupFailure { message: message.clone() },
+        .Pending => (),
+    }
+    let releases = github_list_releases(config, source.owner, source.repo, source.auth) catch {
+        cause => {
+            let error = scan_lookup_error("release list", cause)?
+            catalog.state = .Failed(error.message.clone())
+            fail error
+        },
+    }
+    if !releases.is_empty() || (config.min_release_age is .Some(age) && age.amount > 0) {
+        catalog = release_catalog(releases, config.min_release_age)
+        return
+    }
+    // Tags have no publication dates. Use them only after a successful empty release list.
+    source.tags = github_list_tags(config, source.owner, source.repo, source.auth) catch {
+        cause => {
+            let error = scan_lookup_error("tag list", cause)?
+            catalog.state = .Failed(error.message.clone())
+            fail error
+        },
+    }
+    catalog = tag_catalog(source.tags)
+}

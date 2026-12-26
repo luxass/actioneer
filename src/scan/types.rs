@@ -58,7 +58,7 @@ pub enum AuditIssue {
         /// Human-readable [`crate::engine::ReferenceKind`] label.
         reference_kind: String,
     },
-    /// The current written ref could not be resolved through GitHub.
+    /// A required pin, release, or source line could not be resolved.
     ResolutionFailed {
         /// User-facing resolution failure summary.
         message: String,
@@ -225,6 +225,18 @@ impl ScanReport {
     /// All reference reports across workflows, in document order.
     pub fn all_references(&self) -> impl Iterator<Item = &ReferenceReport> {
         self.workflows.iter().flat_map(|w| w.references.iter())
+    }
+
+    /// First resolution failure per affected reference, in workflow order.
+    pub fn unresolved_references(&self) -> impl Iterator<Item = (&LocatedReference, &str)> {
+        self.all_references().filter_map(|row| {
+            row.issues.iter().find_map(|issue| match issue {
+                AuditIssue::ResolutionFailed { message } => {
+                    Some((&row.resolved.located, message.as_str()))
+                }
+                _ => None,
+            })
+        })
     }
 
     /// References with a planned change.

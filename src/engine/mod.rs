@@ -95,11 +95,11 @@ impl ReferenceKind {
     /// | Kind | Updatable |
     /// |------|-----------|
     /// | `Action` | `true` |
-    /// | `ReusableWorkflow` | `false` (planned) |
+    /// | `ReusableWorkflow` | `true` (remote job calls only) |
     /// | `Docker` | `false` |
     /// | `LocalAction` | `false` |
     pub fn is_updatable(self) -> bool {
-        matches!(self, Self::Action)
+        matches!(self, Self::Action | Self::ReusableWorkflow)
     }
 }
 
@@ -193,9 +193,8 @@ pub struct ActionReference {
 
     /// 1-based line number in the source file where the `uses:` key appears.
     ///
-    /// Determined by a sequential forward scan of the raw content after YAML
-    /// deserialization. Accurate as long as the same `uses:` value does not appear
-    /// multiple times in the same document; see `docs/engine.md` § "Line tracking".
+    /// Missing when the source scanner cannot unambiguously match this value
+    /// to a standalone `uses:` line. See `docs/engine.md` § "Line tracking".
     pub line: Option<u32>,
 
     /// Trailing comment on the `uses:` line, if present.
@@ -213,6 +212,13 @@ pub struct ActionReference {
 }
 
 impl ActionReference {
+    /// Remote actions and job-level workflow calls can receive automatic updates.
+    pub fn is_updatable(&self) -> bool {
+        self.kind.is_updatable()
+            && !self.is_local_reusable_workflow()
+            && (self.kind != ReferenceKind::ReusableWorkflow || self.step_index.is_none())
+    }
+
     /// Returns `true` for repository-local reusable workflow calls.
     ///
     /// These references have reusable-workflow syntax but no GitHub repository

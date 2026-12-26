@@ -16,8 +16,8 @@ use crate::scan::{
 ///
 /// This reads workflows relative to the current directory, may use the GitHub
 /// cache or network, and writes selected workflows when apply mode is enabled.
-/// Results go to stdout and failures to stderr. Planning succeeds when the scan
-/// completes; apply succeeds only when its report contains no failures.
+/// Results go to stdout and failures to stderr. Incomplete scans return a failing
+/// status. Previews still show known changes, but bulk apply requires a complete scan.
 pub fn run(config: &ActioneerConfig, workflow_paths: &[PathBuf]) -> ExitCode {
     let root = Path::new(".");
     let client = GitHubClient::new(config, cache_dir());
@@ -30,6 +30,11 @@ pub fn run(config: &ActioneerConfig, workflow_paths: &[PathBuf]) -> ExitCode {
         }
     };
 
+    let incomplete = report_resolution_failures(&report);
+    if incomplete && config.apply && !config.dry_run {
+        eprintln!("error: cannot apply an incomplete scan. No files modified.");
+        return ExitCode::FAILURE;
+    }
     let should_apply = config.apply || config.dry_run;
 
     if !should_apply {
@@ -37,7 +42,11 @@ pub fn run(config: &ActioneerConfig, workflow_paths: &[PathBuf]) -> ExitCode {
             Some(OutputMode::Json) => render_plan_json(&report, config),
             Some(OutputMode::Plain) | None => render_plan_plain(&report, config),
         }
-        return ExitCode::SUCCESS;
+        return if incomplete {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     let targets = all_planned_targets(&report);
@@ -54,11 +63,30 @@ pub fn run(config: &ActioneerConfig, workflow_paths: &[PathBuf]) -> ExitCode {
         Some(OutputMode::Plain) | None => print_apply_plain(&apply_report, config.dry_run),
     }
 
-    if apply_report.failures.is_empty() {
+    if !incomplete && apply_report.failures.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn report_resolution_failures(report: &ScanReport) -> bool {
+    let mut unresolved = report.unresolved_references();
+    let Some((located, message)) = unresolved.next() else {
+        return false;
+    };
+    let line = located
+        .reference
+        .line
+        .map(|line| format!(":{line}"))
+        .unwrap_or_default();
+    eprintln!(
+        "error: incomplete scan ({} unresolved). {}{line}: {}: {message}. Run actioneer audit for details.",
+        1 + unresolved.count(),
+        located.workflow_path.display(),
+        located.reference.raw
+    );
+    true
 }
 
 fn render_plan_json(report: &ScanReport, config: &ActioneerConfig) {
@@ -68,6 +96,7 @@ fn render_plan_json(report: &ScanReport, config: &ActioneerConfig) {
             let planned = reference.planned.as_ref().unwrap();
             serde_json::json!({
                 "workflow": path,
+                "line": reference.resolved.located.reference.line,
                 "action": reference.resolved.located.reference.raw,
                 "from": {
                     "pin": planned.from_ref,
@@ -76,7 +105,7 @@ fn render_plan_json(report: &ScanReport, config: &ActioneerConfig) {
                 },
                 "to": {
                     "pin": planned.to_ref,
-                    "version": planned.to_comment,
+                    "version": planned.to_comment.as_ref().unwrap_or(&planned.to_ref),
                     "label": plan_to_label(planned, config.pin),
                 },
                 "reason": planned.reason,

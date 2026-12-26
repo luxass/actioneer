@@ -18,8 +18,8 @@ pub struct WorkflowPathArgs {
 #[command(
     name = "actioneer",
     version,
-    about = "GitHub Actions CLI",
-    args_conflicts_with_subcommands = true
+    about = "Audit and update GitHub Actions workflow pins",
+    subcommand_precedence_over_arg = true
 )]
 /// Parsed command line for actioneer.
 pub struct Cli {
@@ -81,7 +81,7 @@ pub struct ConfigArgs {
     pub update: Option<UpdateLevel>,
 
     /// Skip processing branches (pass --skip-branches=false to explicitly disable)
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub skip_branches: Option<bool>,
 
     /// Minimum release age before considering an update (e.g. 7d, 4h, 30m)
@@ -89,11 +89,11 @@ pub struct ConfigArgs {
     pub min_release_age: Option<RelativeDuration>,
 
     /// Never perform network requests; use the local cache only
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub offline: Option<bool>,
 
     /// Bypass cache reads/writes; always fetch fresh data from the network
-    #[arg(long = "no-cache", global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long = "no-cache", global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub no_cache: Option<bool>,
 
     /// Output mode: "plain" or "json" (update uses TUI unless overridden)
@@ -101,10 +101,10 @@ pub struct ConfigArgs {
     pub mode: Option<OutputMode>,
 
     /// Write planned updates to workflow files
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub apply: Option<bool>,
 
     /// Preview file writes without modifying workflows (implies --apply)
-    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "true")]
+    #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub dry_run: Option<bool>,
 }

@@ -42,6 +42,38 @@ fn parses_global_flags_before_path() {
 }
 
 #[test]
+fn boolean_flags_do_not_consume_a_workflow_path_or_subcommand() {
+    for flag in [
+        "--offline",
+        "--no-cache",
+        "--skip-branches",
+        "--dry-run",
+        "--apply",
+    ] {
+        let cli = Cli::try_parse_from(["actioneer", flag, "ci.yml"]).unwrap();
+        assert_eq!(cli.workflow_paths(), &[PathBuf::from("ci.yml")]);
+    }
+    let cli = Cli::try_parse_from([
+        "actioneer",
+        "--offline",
+        "--mode",
+        "json",
+        "audit",
+        "ci.yml",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(actioneer::cli::Command::Audit { .. })
+    ));
+    assert_eq!(cli.workflow_paths(), &[PathBuf::from("ci.yml")]);
+    assert_eq!(cli.config.offline, Some(true));
+    let cli =
+        Cli::try_parse_from(["actioneer", "update", "--skip-branches=false", "ci.yml"]).unwrap();
+    assert_eq!(cli.config.skip_branches, Some(false));
+}
+
+#[test]
 fn default_has_no_paths() {
     let cli = Cli::try_parse_from(["actioneer"]).unwrap();
     assert!(cli.workflow_paths().is_empty());

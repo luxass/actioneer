@@ -59,4 +59,15 @@ jobs:
         run: blood build -o actioneer
 
       - name: Run the Blood tests
-        run: blood test --engine native
+        shell: bash
+        run: |
+          # Keep the full log and surface the failing test and assertion in the PR checks.
+          blood test --engine native --no-color 2>&1 | awk '
+            { print }
+            /^actioneer\..* \(depth / { name = $0; sub(/ \(depth .*/, "", name) }
+            /^  fail cases=|^refused / {
+              message = name " " $0
+              gsub(/%/, "%25", message)
+              print "::error::" message
+            }
+          '

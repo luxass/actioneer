@@ -1,119 +1,226 @@
 namespace actioneer
 
-priv fn tui_test_row(path: str) -> Row {
-    Row {
-        path: path.clone(),
-        reference: ActionReference { raw: "actions/checkout@v4", kind: .Action, pin_kind: .Tag, job_id: "ci" },
-        plan: Plan { from_ref: "v4", to_ref: "v5", from_version: .None, to_sha: "", to_comment: .None, reason: .SemverBump { level: .Major } },
-        from_label: "v4", to_label: "v5",
+priv fn tui_screen(mut app: TuiApp, width: u64, height: u64) -> str {
+    let grid = terminal.new_grid(width, height)
+    tui_draw(mut grid, mut app)
+    let text = ""
+    for y in 0..height {
+        for x in 0..width {
+            if terminal.cell_width(grid, x, y) != 0 { text.push(terminal.cell_text(grid, x, y)) }
+        }
+        text.push("\n")
+    }
+    text
+}
+
+priv fn tui_fleet(size: u64) -> Scan {
+    let scan = Scan {}
+    for i in 0..size {
+        let id = ""
+        std.text.push_u64_pad_start(mut id, i, 3, std.text.Char('0'))
+        scan.rows.push(tui_action_row("ci-$id.yml", 10, "org/run-$id@v4", "v4", "v4.2.0"))
+    }
+    scan.audit.stats = Stats { workflows: size, references: size, planned: size }
+    scan
+}
+
+test "the selector distinguishes action manifests with the same filename" {
+    let scan = tui_fleet(2)
+    scan.rows[0].path = ".github/actions/build/action.yml"
+    scan.rows[1].path = "tools/lint/action.yml"
+    let app = tui_ready(move scan)
+    let text = tui_screen(mut app, 100, 24)
+    assert text.contains(".github/actions/build/action.yml")
+    assert text.contains("tools/lint/action.yml")
+}
+
+test "long_workflow_and_action_names_leave_room_for_both_pins" {
+    let scan = tui_sample_report()
+    let row = scan.rows.pop()?
+    row.path = "release-部署-very-long-production-workflow.yaml"
+    row.reference.raw = "owner/project/.github/workflows/部署-production-deploy.yml@v4"
+    row.plan.to_ref = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    row.plan.to_comment = .Some("v4.2.0")
+    scan.rows.push(update_row(row.path, row.reference, row.plan, Config { pin: .Sha }))
+    let app = tui_ready(move scan)
+    let sizes: Vec<(u64, u64)> = [(32, 7), (40, 12), (60, 10), (80, 24), (150, 45)]
+    for (width, height) in sizes {
+        let text = tui_screen(mut app, width, height)
+        for label in ["0/1 selected", "From", "To", "release-", ".yaml", "q quit"] { assert text.contains(label) }
+        let found = false
+        for line in text.lines() {
+            if !line.contains("[ ]") { continue }
+            found = true
+            assert line.contains("owner") && line.contains(".yml")
+            assert line.contains("v4 ") && line.contains("v4.2.0") && !line.contains("@")
+            if width == 150 {
+                assert line.contains("/.github/workflows/部署-production-deploy.yml")
+                assert line.contains("v4.2.0 (bbbb")
+            } else {
+                assert line.contains("…")
+            }
+        }
+        assert found
+    }
+    assert tui_test_keys(mut app, "\r").is_none()
+    assert tui_screen(mut app, 32, 7).contains(".yaml (1)")
+}
+
+test "page_and_end_navigation_keep_focus_visible_across_resizes" {
+    let app = tui_ready(tui_fleet(512))
+    let _ = tui_screen(mut app, 48, 9)
+    assert tui_test_keys(mut app, "\x1b[6~").is_none()
+    assert tui_screen(mut app, 48, 9).contains("›▾ ci-002.yml")
+    assert tui_test_keys(mut app, "\x1b[5~").is_none()
+    assert app.list.focus == 0
+    assert tui_test_keys(mut app, "\x1b[F\x1b[B ").is_none()
+    let sizes: Vec<(u64, u64)> = [(120, 40), (32, 7), (80, 24)]
+    for (width, height) in sizes {
+        let text = tui_screen(mut app, width, height)
+        assert text.contains("›[✓] org/run-511") && text.contains("ci-511.yml:10")
+        assert app.list.scroll + app.list.viewport == app.list.lines.len()
+    }
+    let tiny: Vec<(u64, u64)> = [(20, 24), (80, 4), (31, 7), (32, 6)]
+    for (width, height) in tiny {
+        assert tui_screen(mut app, width, height).contains("Resize 32×7")
+        assert app.list.viewport == 0
+        assert tui_test_keys(mut app, "\rn k\x1b[H\x1b[5~a").is_none()
+        assert app.list.selected.len() == 1
+    }
+    assert tui_screen(mut app, 45, 8).contains("›[✓] org/run-511")
+    assert tui_test_keys(mut app, "\x1b[H\x1b[A").is_none()
+    assert tui_screen(mut app, 80, 24).contains("›▾ ci-000.yml")
+}
+
+test "selection_survives_collapse_and_apply_only_targets_checked_rows" {
+    let app = tui_ready(tui_fleet(3))
+    assert tui_test_keys(mut app, "j\r").is_none()
+    assert tui_screen(mut app, 60, 10).contains("Select at least one update")
+    assert tui_test_keys(mut app, " ").is_none()
+    for kind in [terminal.KEY_RELEASE, terminal.KEY_REPEAT] {
+        let keys: Vec<u32> = [' ', 'n', 'a', terminal.KEY_ENTER]
+        for code in keys {
+            assert tui_event(mut app, .Key { code, kind, mods: 0 }).is_none()
+        }
+    }
+    assert !app.list.prompt
+    assert tui_test_keys(mut app, "k\r").is_none()
+    let collapsed = tui_screen(mut app, 60, 10)
+    assert collapsed.contains("›▸ ci-000.yml (1)") && !collapsed.contains("org/run-000")
+    assert collapsed.contains("1/3 selected") && collapsed.contains("Enter open")
+    assert tui_test_keys(mut app, "a").is_none()
+    assert app.list.selected.len() == 3
+    assert tui_test_keys(mut app, "n").is_none()
+    assert app.list.selected.is_empty()
+    let exit = tui_test_keys(mut app, " j k \x1b[F\r").get()?
+    assert exit == .Submit
+    let update = tui_finish_update(move app, exit).value()?.get()?
+    assert update.selected == [0]
+    let target = update.scan.rows[update.selected[0]]
+    assert target.path == "ci-000.yml" && target.reference.line == .Some(10)
+}
+
+test "empty_and_partial_reports_show_all_blockers_without_a_success_mark" {
+    for planned in 0..=1 {
+        let scan = tui_fleet(0)
+        if planned == 1 { scan.rows.push(tui_action_row("ci-003.yml", 10, "org/run-003@v4", "v4", "v4.2.0")) }
+        scan.audit.stats = Stats { planned, workflows: planned + 3, references: planned + 3, blocked: 1, config_blocked: 2 }
+        scan.unresolved = 1
+        let app = tui_ready(move scan)
+        let text = tui_screen(mut app, 32, 7)
+        assert text.contains("1 blocked by audit rules")
+        assert text.contains("2 blocked by minor level")
+        assert text.contains("1 unresolved") && !text.contains("✓")
+        assert text.contains("No updates planned.") == (planned == 0)
+        if planned == 0 {
+            assert text.contains("Workflows: 3  References: 3") && !text.contains("Enter")
+            assert tui_test_keys(mut app, "\r").is_none() && !app.list.prompt
+        } else {
+            assert tui_test_keys(mut app, "\x1b[B\r").is_none()
+            let prompted = tui_screen(mut app, 32, 7)
+            assert prompted.contains("›[ ] org/run-003") && prompted.contains("Select at least one update.")
+            assert app.list.viewport == 1
+        }
+        app.level = .Patch
+        assert tui_screen(mut app, 100, 24).contains("1 blocked by audit rules  2 blocked by patch level  1 unresolved")
     }
 }
 
-priv fn tui_test_keys(mut state: TuiSelector, rows: Vec<Row>, keys: str) -> TuiDecision {
-    let decoder = terminal.decoder()
-    loop {
-        let event = terminal.next_event(keys, mut decoder, true)
-        if event is .None { return .Continue }
-        let decision = tui_event(mut state, rows, event)
-        if !(decision is .Continue) { return decision }
-    }
+test "quitting_a_clean_empty_scan_does_not_apply" {
+    let app = tui_ready(tui_fleet(0))
+    let text = tui_screen(mut app, 80, 24)
+    assert text.contains("Workflows: 0  References: 0")
+    assert !text.contains("blocked") && !text.contains("apply") && !text.contains("selected")
+    let exit = tui_test_keys(mut app, "\x1b").get()?
+    assert tui_finish_update(move app, exit).value()?.is_none()
 }
 
-test "tui groups contiguous workflows and skips spacer lines" {
-    let rows: Vec<Row> = [tui_test_row("ci.yml"), tui_test_row("ci.yml"), tui_test_row("lint.yml")]
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    assert state.lines.len() == 5
-    assert state.lines[3].offset == 6
-    assert state.selected.is_empty()
-    let _ = tui_test_keys(mut state, rows, "k\r")
-    assert state.lines.len() == 3 && state.lines[1].offset == 3
-    let _ = tui_test_keys(mut state, rows, " jj\x1b[Bjj")
-    assert state.focus == 4
-    let _ = tui_test_keys(mut state, rows, "\x1b[A")
-    assert state.focus == 3
-}
-
-test "tui submits original indices including folded selections in scan order" {
-    let rows: Vec<Row> = [tui_test_row("ci.yml"), tui_test_row("ci.yml"), tui_test_row("lint.yml")]
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    let _ = tui_test_keys(mut state, rows, "j\r")
-    assert state.prompt
-    let decision = tui_test_keys(mut state, rows, "jjj kkk k jj\r")
-    assert decision is .Submit { indices } && indices == [0, 2]
-}
-
-test "tui all and none include collapsed updates and quit never submits" {
-    let rows: Vec<Row> = [tui_test_row("ci.yml"), tui_test_row("lint.yml")]
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    let _ = tui_test_keys(mut state, rows, " a")
-    assert state.selected.len() == 2
-    let _ = tui_test_keys(mut state, rows, "n")
-    assert state.selected.is_empty()
-    assert tui_test_keys(mut state, rows, "aq") is .Cancel
-    assert tui_test_keys(mut state, rows, "\x03") is .Cancel
-    assert tui_test_keys(mut state, rows, "\x1b") is .Cancel
+test "dismissing_a_failed_scan_returns_the_error_instead_of_an_empty_outcome" {
+    let app = TuiApp {}
+    let pending = tui_screen(mut app, 40, 8)
+    assert pending.contains("scanning workflows") && pending.contains("Resolving action versions...")
+    assert tui_test_keys(mut app, "\r").is_none()
+    tui_finish_scan(mut app, .Err("bad workflow"))
+    let text = tui_screen(mut app, 40, 8)
+    assert text.contains("Scan failed: bad workflow")
+    assert !text.contains("No updates") && !text.contains("apply")
+    assert tui_screen(mut app, 20, 4).contains("Scan failed. q quit")
+    let exit = tui_test_keys(mut app, "q").get()?
+    assert tui_finish_update(move app, exit) is .Err(message) && message == "scan failed: bad workflow"
 }
 
 test "tui renders selected rows, workflow basenames and version labels" {
-    let rows: Vec<Row> = [tui_test_row(".github/workflows/ci.yml")]
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    let _ = tui_test_keys(mut state, rows, "j ")
-    let grid = terminal.new_grid(100, 24)
-    tui_draw(mut grid, mut state, rows)
-    assert terminal.cell_text(grid, 9, 5) == "c"
-    assert terminal.cell_text(grid, 3, 7) == "✓"
-    assert terminal.cell_text(grid, 23, 7) == " "
-    assert terminal.cell_text(grid, 41, 7) == "4"
-    assert terminal.cell_text(grid, 70, 7) == "5"
-    assert terminal.cell_text(grid, 56, 22) == "1"
-    assert terminal.cell_text(grid, 68, 22) == "q"
-    assert tui_label("v1 (1234567890123456789)", 12) == "v1 (…)"
-    assert tui_label("v1\x1b[2J", 26) == "v1\\e[2J"
+    let app = tui_ready(tui_sample_report())
+    let wide = tui_screen(mut app, 100, 24)
+    assert wide.contains("actioneer / update  v0.2.0") && wide.contains(" planned changes ")
+    assert wide.contains("PgUp/PgDn  Home/End") && wide.contains("Enter fold")
+    assert tui_test_keys(mut app, "j ").is_none()
+    let compact = tui_screen(mut app, 32, 7)
+    assert compact.contains("1/1 selected") && compact.contains("ci.yml:10") && !compact.contains(".github/")
+    assert compact.contains("›[✓] actio…ckout") && compact.contains("v4 ") && compact.contains("v4.2.0")
+    assert compact.contains("Enter apply") && compact.contains("q quit") && !compact.contains("PgUp")
+    assert !tui_screen(mut app, 63, 16).contains("╭")
+    assert !tui_screen(mut app, 64, 15).contains("╭")
+    assert tui_screen(mut app, 64, 16).contains("╭")
 }
 
 test "tui scrolls the focused row into view on resize and prompt" {
-    let rows: Vec<Row> = []
-    for i in 0..20 { rows.push(tui_test_row("ci.yml")) }
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    let _ = tui_test_keys(mut state, rows, "jjjjjjjjjjjjjjjjjjjj")
-    let grid = terminal.new_grid(100, 40)
-    tui_draw(mut grid, mut state, rows)
-    assert state.scroll == 0
-    terminal.resize(mut grid, 60, 24)
-    tui_draw(mut grid, mut state, rows)
-    assert state.scroll == 7
-    assert terminal.cell_text(grid, 49, 22) == "q"
-    let _ = tui_test_keys(mut state, rows, "\r")
-    tui_draw(mut grid, mut state, rows)
-    assert state.scroll == 9
-    assert terminal.cell_text(grid, 7, 19) == "a"
-    let _ = tui_test_keys(mut state, rows, "kkkkkkkkkkkkkkkkkkkk")
-    tui_draw(mut grid, mut state, rows)
-    assert state.scroll == 0
+    let scan = Scan {}
+    for i in 1..=20 { scan.rows.push(tui_action_row("ci.yml", i, "actions/checkout@v4", "v4", "v5")) }
+    let app = tui_ready(move scan)
+    assert tui_test_keys(mut app, "\x1b[F").is_none()
+    assert tui_screen(mut app, 100, 40).contains("ci.yml:20")
+    assert app.list.scroll == 0
+    assert tui_screen(mut app, 60, 10).contains("›[ ] actions/checkout")
+    assert app.list.scroll == 14
+    assert tui_test_keys(mut app, "\r").is_none()
+    assert tui_screen(mut app, 60, 10).contains("›[ ] actions/checkout")
+    assert app.list.scroll == 15
+    assert tui_test_keys(mut app, "\x1b[H").is_none()
+    assert app.list.scroll == 0
 }
 
 test "tui empty list and small terminals remain cancellable" {
-    let rows: Vec<Row> = []
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    let grid = terminal.new_grid(80, 24)
-    tui_draw(mut grid, mut state, rows)
-    assert terminal.cell_text(grid, 5, 4) == "✓"
-    terminal.resize(mut grid, 10, 4)
-    tui_draw(mut grid, mut state, rows)
-    assert terminal.cell_text(grid, 1, 0) == "T"
-    assert tui_test_keys(mut state, rows, "ajk \rq") is .Cancel
+    let app = tui_ready(Scan {})
+    assert tui_screen(mut app, 80, 24).contains("No updates planned.")
+    assert tui_screen(mut app, 10, 4).contains("Resize")
+    assert tui_screen(mut app, 1, 1) == "R\n"
+    assert tui_screen(mut app, 0, 0).is_empty()
+    assert tui_test_keys(mut app, "ajk \rq") == .Some(.Cancel)
 }
 
-test "tui ignores commands inside bracketed paste" {
-    let rows: Vec<Row> = [tui_test_row("ci.yml")]
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    assert tui_test_keys(mut state, rows, "\x1b[200~aj\rq\x1b[201~") is .Continue
-    assert state.selected.is_empty() && state.focus == 0
+test "tui fits sanitized pins by cell width and preserves combining marks" {
+    let scan = tui_sample_report()
+    scan.rows[0].from_label = "v1\x1b[2J"
+    scan.rows[0].to_label = "v4.2.0 (123456789ab…)"
+    scan.rows[0].reference.raw = "abcdé-very-long-部署-name.yml@v4"
+    let app = tui_ready(move scan)
+    let narrow = tui_screen(mut app, 32, 7)
+    assert narrow.contains("abcdé…e.yml") && narrow.contains("v1\\e[2J")
+    assert narrow.contains("v4.2.0") && !narrow.contains("(123")
+    let medium = tui_screen(mut app, 42, 8)
+    assert medium.contains("v4.2.0 (12…)")
+    let failed = TuiApp {}
+    tui_finish_scan(mut failed, .Err(".github/workflows/部署-long-workflow.yml: bad\x1b[2J"))
+    assert tui_screen(mut failed, 32, 7).contains("bad\\e[2J")
 }

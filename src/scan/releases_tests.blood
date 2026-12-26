@@ -1,0 +1,73 @@
+namespace actioneer
+
+priv fn test_release(tag: str) -> Release {
+    Release { tag_name: tag.clone(), published_at: "2020-06-01T00:00:00Z", prerelease: false }
+}
+
+test "update_levels_pick_the_highest_eligible_release_independent_of_api_order" {
+    let items: Vec<Release> = []
+    for tag in ["v4.2.1", "v5.0.0", "v4.1.1", "v6.0.0-rc.1", "v4.1.2", "v4.0.0", "v4", "6.1.2"] {
+        items.push(test_release(tag))
+    }
+    let preview = test_release("v4.2.2")
+    preview.prerelease = true
+    items.push(move preview)
+    let releases = scan_releases(items, std.time.parse_rfc3339("2024-01-01T00:00:00Z")?, .None)
+    let current = semver.Version.new(4, 1, 0)
+    assert newer_release(releases, current, .Patch) == .Some("v4.1.2")
+    assert newer_release(releases, current, .Minor) == .Some("v4.2.1")
+    assert newer_release(releases, current, .Major) == .Some("v5.0.0")
+}
+
+test "build_metadata_is_not_a_version_bump" {
+    let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
+    let releases = scan_releases([test_release("v4.1.0+build")], now, .None)
+    assert releases.len() == 1
+    assert newer_release(releases, semver.Version.new(4, 1, 0), .Patch).is_none()
+}
+
+test "young_releases_can_identify_a_major_pin_but_never_become_targets" {
+    let items: Vec<Release> = [test_release("v4.1.0"), test_release("v4.2.0"), test_release("v5.1.0")]
+    items[1].published_at = "9999-06-01T00:00:00Z"
+    items[2].published_at = "9999-06-01T00:00:00Z"
+    let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
+    let releases = scan_releases(items, now, .Some(604800))
+    assert scan_latest_on_major(releases, 4) == .Some("v4.1.0")
+    assert scan_latest_on_major(releases, 5).is_none()
+    assert exact_release(releases, "v4.2.0").is_none()
+    assert releases[1].tag == "v4.2.0" && !releases[1].old_enough
+}
+
+test "lagging_major_pin_stays_on_its_line_even_if_a_new_major_exists" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.Tag, "v4", .None)
+        let config = Config { pin: .Tag, update: .Major, offline: true }
+        let report = scan_reference(config, reference, scan_test_releases(), mut source)?
+        let planned = report.planned.get()?
+        assert planned.from_version == .Some("v4")
+        assert planned.to_ref == "v4.2.0"
+    }
+}
+
+test "major_pin_with_no_matching_release_never_downgrades_to_guessed_version" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        source.resolved.insert("v4", ResolvedRef { sha: "unknown", ref_kind: .Tag })
+        let reference = scan_test_reference(.Tag, "v4", .None)
+        let report = scan_reference(Config { offline: true }, reference, scan_test_releases(), mut source)?
+        assert !report.blocked && report.planned.is_none()
+    }
+}
+
+test "verified SHA comparison ignores case and a major version is not inferred from a plain number" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let sha = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        source.resolved.insert("v4.2.0", ResolvedRef { sha: std.text.ascii_lower_str(sha), ref_kind: .Tag })
+        let reference = scan_test_reference(.FullSha, sha, .Some("v4.2.0"))
+        let report = scan_reference(Config { offline: true }, reference, [test_release("v4.2.0")], mut source)?
+        assert report.issues.is_empty() && report.planned.is_none()
+        assert scan_major("4").is_none()
+    }
+}

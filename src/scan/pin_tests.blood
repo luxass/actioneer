@@ -23,7 +23,7 @@ test "would_change_normalizes_major_only_tag" {
     let reference = checkout_reference(.Tag, "v4", .None)
     let config = Config { pin: .Tag }
     let planned = scan_tag_plan("v4")
-    let change = scan_plan(config, reference, scan_written_pin(reference), planned.to_ref, planned.to_sha).get()?
+    let change = scan_plan(config, reference, planned.to_ref, planned.to_sha, planned.to_sha, false).get()?
     assert change.from_ref == planned.from_ref
     assert change.to_ref == planned.to_ref
     let row = update_row(".github/workflows/ci.yml", reference, planned, config)

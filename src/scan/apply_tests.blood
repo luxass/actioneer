@@ -77,3 +77,155 @@ test "apply_fails_when_line_changed_since_scan" {
         assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == changed
     }
 }
+
+priv fn tag_bump_rows(path: str, scanned: str) -> Vec<Row> fails { NotFound } {
+    let doc = parse_workflow(scanned).value()?
+    let plan = checkout_tag_plan()
+    let rows: Vec<Row> = []
+    for reference in doc.references {
+        rows.push(update_row(path, reference, plan, Config { pin: .Tag }))
+    }
+    rows
+}
+
+priv fn apply_all_tags(rows: Vec<Row>, dry_run: bool) -> ApplyReport needs { std.sys.Fs } {
+    let selected: Vec<u64> = []
+    for i in 0..rows.len() { selected.push(i) }
+    apply_updates(rows, selected, Config { pin: .Tag, dry_run })
+}
+
+test "apply_rejects_stale_lines_and_comments_but_writes_valid_targets" {
+    provide { std.sys.MemFs } {
+        let scanned = """
+            jobs:
+              build:
+                steps:
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0 # v4.1.0
+                  - uses: actions/checkout@v4.1.0 # v4.1.0
+                  - uses: actions/cache@v4.1.0
+            """
+        let on_disk = """
+            jobs:
+              build:
+                steps:
+                  # - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v9.9.9
+                  - uses: actions/checkout@v4.1.0 # keep this
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0 # edited
+                  - uses: actions/cache@v4.1.0
+            """
+        std.sys.write_text("ci.yml", on_disk)?
+        let rows = tag_bump_rows("ci.yml", scanned)?
+        for dry_run in [true, false] {
+            let report = apply_all_tags(rows, dry_run)
+            assert report.dry_run == dry_run
+            assert report.failures.len() == 5
+            assert report.applied.len() == 1
+            assert report.applied[0].line == 9
+            for i in 0..5 { assert report.failures[i].line == 4 + i }
+            for i in 2..5 { assert report.failures[i].message.contains("comment") }
+            if dry_run { assert std.sys.Fs.read_text("ci.yml")? == on_disk }
+        }
+        assert std.sys.Fs.read_text("ci.yml")? == on_disk.replace("cache@v4.1.0", "cache@v4.2.0")
+    }
+}
+
+test "apply_refuses_identical_text_that_is_no_longer_a_workflow_reference" {
+    provide { std.sys.MemFs } {
+        let scanned = "jobs:\n  build:\n    steps:\n      -   name: Checkout\n          uses: actions/checkout@v4.1.0\n"
+        let rows = tag_bump_rows("ci.yml", scanned)?
+        let script = scanned.replace("-   name: Checkout", "- run: |")
+        assert parse_workflow(script).value()?.references.is_empty()
+        for changed in [script, scanned.replace("build:", "publish:")] {
+            std.sys.write_text("ci.yml", changed)?
+            let report = apply_all_tags(rows, false)
+            assert report.failures.len() == 1
+            assert report.applied.is_empty()
+            assert std.sys.Fs.read_text("ci.yml")? == changed
+        }
+    }
+}
+
+test "apply_preserves_each_line_ending_and_missing_final_newline" {
+    provide { std.sys.MemFs } {
+        let mixed = "jobs:\r\n  build:\n    steps:\r\n      - uses: 'actions/checkout@v4.1.0' # v4.1.0  \r\n      - run: echo unchanged\n      - uses: actions/cache@v4.1.0\n      - uses: \"actions/checkout@v4.1.0\""
+        for content in [checkout_workflow("v4.1.0").replace("\n", "\r\n"), mixed] {
+            std.sys.write_text("ci.yml", content)?
+            let rows = tag_bump_rows("ci.yml", content)?
+            let report = apply_all_tags(rows, false)
+            assert report.failures.is_empty()
+            assert report.applied.len() == rows.len()
+            assert std.sys.Fs.read_text("ci.yml")? == content.replace("v4.1.0", "v4.2.0")
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "apply_preserves_file_permissions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/ci.yml"
+        let source = checkout_workflow("v4.1.0")
+        std.sys.write_text(path, source)?
+        let original = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move original)
+        std.os.fchmod(original.borrow().raw_fd(), 0o750)?
+        let before = std.sys.Fs.stat(path)?
+        let report = apply_all_tags(tag_bump_rows(path, source)?, false)
+        assert report.applied.len() == 1
+        assert report.failures.is_empty()
+        let after = std.sys.Fs.stat(path)?
+        assert (after.mode & 0o777) == 0o750
+        // The original file is still open. An in-place truncate would keep its identity.
+        assert before.file_id() != after.file_id()
+        assert std.sys.Fs.read_text(path)? == checkout_workflow("v4.2.0")
+    }
+}
+
+test "apply_leaves_existing_temp_files_alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/ci.yml"
+        let source = checkout_workflow("v4.1.0")
+        std.sys.write_text(path, source)?
+        let (pid, _) = std.sys.Fs.temp_seed("ci.yml")
+        let existing: Vec<str> = []
+        for i in 0..2 {
+            existing.push("${dir.path()}/.actioneer-$pid-$i.tmp")
+            existing.push(std.os.temp_name(dir.path(), "ci.yml", pid, i))
+        }
+        for file in existing { std.sys.write_text(file, "unrelated")? }
+        let report = apply_all_tags(tag_bump_rows(path, source)?, false)
+        assert report.applied.len() == 1
+        assert std.sys.Fs.read_text(path)? == checkout_workflow("v4.2.0")
+        for file in existing { assert std.sys.Fs.read_text(file)? == "unrelated" }
+        assert std.sys.Fs.list(dir.path())?.len() == existing.len() + 1
+    }
+}
+
+test "apply_rejects_ambiguous_report_lines_only_in_the_affected_workflow" {
+    provide { std.sys.MemFs } {
+        let source = checkout_workflow("v4.1.0")
+        for path in ["a.yml", "b.yml"] { std.sys.write_text(path, source)? }
+        let rows = tag_bump_rows("a.yml", source)?
+        let duplicate = rows[0].clone()
+        rows.push(move duplicate)
+        let second = tag_bump_rows("b.yml", source)?
+        rows.push(second.pop()?)
+        // Both scanned rows claim a.yml:7 even though only one was selected.
+        let report = apply_updates(rows, [0, 2], Config { pin: .Tag })
+        assert report.failures.len() == 1
+        assert report.failures[0].workflow_path == "a.yml"
+        assert report.failures[0].message == "multiple references for line 7"
+        assert report.applied.len() == 1
+        assert report.applied[0].workflow_path == "b.yml"
+        assert std.sys.Fs.read_text("a.yml")? == source
+        assert std.sys.Fs.read_text("b.yml")? == checkout_workflow("v4.2.0")
+    }
+}

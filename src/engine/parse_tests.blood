@@ -1,5 +1,88 @@
 namespace actioneer
 
+// src/engine/parse.rs
+test "unlocatable_reference_does_not_hide_later_repeated_uses" {
+    let source = "jobs:\n  test:\n    steps:\n      - { uses: actions/cache@v4 }\n      - uses: actions/checkout@v4 # first\r\n      - name: Again\n        uses: 'actions/checkout@v4' # second"
+    let doc = parse_workflow(source).value()?
+    let refs = doc.references
+    assert refs.len() == 3
+    assert refs[0].line.is_none()
+    assert refs[0].line_comment.is_none()
+    assert refs[1].line == .Some(5)
+    assert refs[1].line_comment == .Some("first")
+    assert refs[2].line == .Some(7)
+    assert refs[2].line_comment == .Some("second")
+}
+
+test "source_positions_distinguish_flow_mappings_scripts_and_repeated_values" {
+    let source = """
+        jobs:
+          test:
+            steps:
+              - { uses: actions/cache@v4 }
+              - uses: actions/cache@v4 # real
+              - run: |
+                  uses: actions/checkout@v4
+              - uses: actions/checkout@v4
+              - uses: actions/setup-node@v4
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 4
+    assert doc.references[0].line.is_none()
+    assert doc.references[1].line == .Some(5)
+    assert doc.references[1].line_comment == .Some("real")
+    assert doc.references[2].line == .Some(8)
+    assert doc.references[3].line == .Some(9)
+}
+
+test "shared YAML anchors have no unique uses line" {
+    let source = """
+        jobs:
+          build:
+            steps:
+              - &checkout
+                uses: actions/checkout@v4 # shared
+              - *checkout
+              - uses: actions/checkout@v4 # independent
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 3
+    for i in 0..2 {
+        assert doc.references[i].raw == "actions/checkout@v4"
+        assert doc.references[i].line.is_none()
+        assert doc.references[i].line_comment.is_none()
+    }
+    assert doc.references[2].line == .Some(7)
+    assert doc.references[2].line_comment == .Some("independent")
+}
+
+test "decoded scalars and unrelated keys cannot claim another reference's source position" {
+    let source = """
+        name: Café
+        jobs:
+          build:
+            steps:
+              - uses: "actions/checkout@v\\x34"
+              - uses: |-
+                  actions/checkout@v4
+              - run: echo ok
+                with:
+                  uses: actions/checkout@v4 # unrelated
+              - uses: "actions/checkout@v4" # step
+            uses: actions/checkout@v4 # job
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 4
+    for r in doc.references { assert r.raw == "actions/checkout@v4" }
+    assert doc.references[0].step_index.is_none()
+    assert doc.references[0].line == .Some(12)
+    assert doc.references[0].line_comment == .Some("job")
+    assert doc.references[1].line.is_none()
+    assert doc.references[2].line.is_none()
+    assert doc.references[3].line == .Some(11)
+    assert doc.references[3].line_comment == .Some("step")
+}
+
 test "engine preserves document order, step indices and repeated source lines" {
     let source = "name: CI\non: push\njobs:\n  z:\n    name: Build\n    steps:\n      - run: echo ok\n      - name: Checkout\n        uses: 'actions/checkout@v4' # v4\n  a:\n    steps:\n      - uses: actions/checkout@v4 #\n"
     let .Ok(workflow) = parse_workflow(source) else { assert false; return }
@@ -101,9 +184,10 @@ test "engine rewrites single, double and plain scalars and preserves whitespace"
 }
 
 test "engine verifies the full uses value before rewriting" {
-    let line = "    -  uses:   'a/b@v1'  # old"
-    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .Some("v2")) == .Some("    -  uses:   'a/b@v2'  # v2")
-    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .None) == .Some("    -  uses:   'a/b@v2'")
+    // Like Rust's join, normalize the comment separator, not the head or trailing bytes.
+    let line = "    -  uses:   'a/b@v1'  # old \t\r\n"
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .Some("v2")) == .Some("    -  uses:   'a/b@v2' # v2 \t\r\n")
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .None) == .Some("    -  uses:   'a/b@v2' \t\r\n")
     assert rewrite_uses(line, "a/b@v2", "a/b@v3", .None).is_none()
     assert rewrite_uses("uses: a/b@v10", "a/b@v1", "x", .None).is_none()
     assert rewrite_uses("# uses: a/b@v1", "a/b@v1", "x", .None).is_none()
@@ -112,4 +196,5 @@ test "engine verifies the full uses value before rewriting" {
     assert rewrite_uses("uses: a/b@v1 # note", "a/b@v1 # note", "x", .None).is_none()
     assert rewrite_uses("uses: a/b@v1 ", "a/b@v1 ", "x", .None).is_none()
     assert rewrite_uses("uses: a/b@v1", "a/b@v1", "x\nrun: other", .None).is_none()
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .Some("v2\rrun: other")).is_none()
 }

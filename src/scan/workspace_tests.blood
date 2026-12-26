@@ -203,6 +203,34 @@ test "scan_major_only_tag_plans_normalization_and_flags_floating" {
     }
 }
 
+test "repository lookup ignores case but Git refs do not" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let source = "jobs:\n  build:\n    steps:\n      - uses: Org/Tools@v4.1.0\n      - uses: org/tools@v4.1.0\n      - uses: Org/Tools@V4.1.0\n"
+        write_scan_workflow(source)?
+        seed_scan_tag("Org/Tools", "v4.1.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        seed_scan_releases("Org/Tools", [test_release("v4.1.0")])?
+        let audit = offline_scan([], .Sha)?
+        assert audit.stats.planned == 2 && audit.stats.blocked == 1
+        let branch = audit.workflows[0].references[2]
+        assert branch.issues.contains(.MutableBranch)
+        assert issue_field(scan_issue(branch, "resolution-failed")?, "message").contains("offline cache miss")
+    }
+}
+
+test "unknown-age releases cannot displace an eligible release or cause a config finding" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.Tag, "v4.0.0", .None)
+        let releases: Vec<Release> = [test_release("v4.0.0"), test_release("v4.2.0"), test_release("v5.0.0")]
+        releases[1].published_at = "unknown"
+        releases[2].published_at = "9999-06-01T00:00:00Z"
+        let config = Config { offline: true, update: .Patch, min_release_age: .Some(CliDuration { amount: 7, unit: "d" }) }
+        let report = scan_reference(config, reference, releases, mut source)?
+        assert !report.config_blocked && !report.blocked
+        assert report.planned.get()?.reason == .PinToSha
+    }
+}
+
 test "scan_explicit_workflow_file_path" {
     let stats = provide { std.sys.Host } { scan_basic_workflow("custom", ["custom/ci.yml"])? }
     assert stats.workflows == 1

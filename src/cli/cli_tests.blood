@@ -1,5 +1,9 @@
 namespace actioneer
 
+priv fn parse_cli(args: Vec<str>) -> Result<Invocation, str> needs { std.sys.Fs } {
+    configure_cli(cli_parse_args(args)?)
+}
+
 test "CLI defaults to interactive update and ignores root config" {
     provide { std.sys.MemFs, std.sys.Env.Empty } {
         std.sys.write_text("actioneer.toml", "pin = 'tag'")?
@@ -52,7 +56,7 @@ test "CLI overrides TOML including explicit false" {
         assert stored.min_release_age == .Some(CliDuration { amount: 7, unit: "d" }) && stored.skip_branches
         assert stored.offline && !stored.no_cache
         assert stored.mode == .Some(.Plain) && stored.apply && stored.dry_run
-        let invocation = parse_cli(["update", "--pin=sha", "--update", "patch", "--skip-branches=false", "--min-release-age=05h", "--offline", "false", "--no-cache", "--mode", "json", "--apply=false", "--dry-run=false"]).value()?
+        let invocation = parse_cli(["update", "--pin=sha", "--update", "patch", "--skip-branches=false", "--min-release-age=05h", "--offline=false", "--no-cache", "--mode", "json", "--apply=false", "--dry-run=false"]).value()?
         assert invocation.config.pin == .Sha && invocation.config.update == .Patch
         assert invocation.config.min_release_age == .Some(CliDuration { amount: 5, unit: "h" }) && !invocation.config.skip_branches
         assert !invocation.config.offline && invocation.config.no_cache

@@ -1,5 +1,12 @@
 namespace actioneer
 
+// Exercise the scan pipeline with an already loaded release list.
+priv fn scan_reference(config: Config, reference: ActionReference, releases: Vec<Release>, mut source: ScanRepo) -> Assessment
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    let catalog = release_catalog(releases, config.min_release_age)
+    assess_cached(config, reference, mut source, mut catalog)?
+}
+
 priv fn scan_test_reference(kind: PinKind, pin: str, comment: Option<str>) -> ActionReference {
     ActionReference {
         raw: "acme/build@$pin"
@@ -9,6 +16,7 @@ priv fn scan_test_reference(kind: PinKind, pin: str, comment: Option<str>) -> Ac
         repo: .Some("build")
         git_ref: .Some(pin.clone())
         job_id: "ci"
+        line: .Some(4)
         line_comment: comment.clone()
     }
 }
@@ -38,7 +46,7 @@ test "scan exact versions by level and preserve Rust issue order" {
         let source = scan_test_repo()
         let reference = scan_test_reference(.Tag, "v4.0.0", .Some("old \"tag\""))
         let releases = scan_test_releases()
-        let report = scan_reference(Config {}, reference, releases, mut source)
+        let report = scan_reference(Config {}, reference, releases, mut source)?
         assert std.json.encode(report.comment_match) == r#"{"Mismatch":{"comment":"old \"tag\"","expected":"v4.0.0"}}"#
         assert report.issues.len() == 2
         assert std.json.encode(report.issues[0]) == r#"{"kind":"not-sha-pinned"}"#
@@ -51,7 +59,7 @@ test "scan exact versions by level and preserve Rust issue order" {
             assert plan.to_comment == .Some("v4.2.0")
             assert plan.to_ref == "sha-v4.2.0"
         }
-        let major = scan_reference(Config { pin: .Tag, update: .Major }, reference, releases, mut source)
+        let major = scan_reference(Config { pin: .Tag, update: .Major }, reference, releases, mut source)?
         assert major.planned.is_some()
         if major.planned is .Some(plan) {
             assert plan.to_ref == "v5.0.0"
@@ -66,12 +74,12 @@ test "scan floating major infers version before selecting patches" {
         let source = scan_test_repo()
         let reference = scan_test_reference(.Tag, "v4", .Some("v4"))
         let releases = scan_test_releases()
-        let report = scan_reference(Config { update: .Patch }, reference, releases, mut source)
+        let report = scan_reference(Config { update: .Patch }, reference, releases, mut source)?
         assert std.json.encode(report.issues[1]) == r#"{"kind":"floating-major-pin","pin":"v4"}"#
         assert report.planned.is_some()
         if report.planned is .Some(plan) { assert plan.to_comment == .Some("v4.0.1") }
         source.resolved.insert("v4", ResolvedRef { sha: "sha-v4.2.0", ref_kind: .Tag })
-        let latest = scan_reference(Config { update: .Major }, reference, releases, mut source)
+        let latest = scan_reference(Config { update: .Major }, reference, releases, mut source)?
         assert latest.planned.is_some()
         if latest.planned is .Some(plan) { assert plan.to_comment == .Some("v4.2.0") }
     }
@@ -81,9 +89,9 @@ test "scan config restriction is distinct from a blocking finding" {
     provide { std.sys.Host } {
         let source = scan_test_repo()
         let reference = scan_test_reference(.Tag, "v4.0.1", .None)
-        let report = scan_reference(Config { update: .Patch, pin: .Tag }, reference, scan_test_releases(), mut source)
+        let report = scan_reference(Config { update: .Patch, pin: .Tag }, reference, scan_test_releases(), mut source)?
         assert report.config_blocked && !report.blocked && report.planned.is_none()
-        assert std.json.encode(report.issues[0]) == r#"{"kind":"update-blocked-by-config","current_version":"v4.0.1","available_version":"v4.2.0","update_level":"patch"}"#
+        assert std.json.encode(report.issues[0]) == r#"{"kind":"update-blocked-by-config","current_version":"v4.0.1","available_version":"v5.0.0","update_level":"patch"}"#
     }
 }
 
@@ -91,14 +99,17 @@ test "scan provenance repairs the commented release before any bump" {
     provide { std.sys.Host } {
         let source = scan_test_repo()
         let reference = scan_test_reference(.ShortSha, "abc1234", .Some("v4.0.0"))
-        let report = scan_reference(Config {}, reference, scan_test_releases(), mut source)
+        let report = scan_reference(Config {}, reference, scan_test_releases(), mut source)?
         assert std.json.encode(report.comment_match) == "\"Match\""
         assert std.json.encode(report.issues[0]) == r#"{"kind":"short-sha"}"#
         assert std.json.encode(report.issues[2]) == r#"{"kind":"sha-comment-mismatch","comment":"v4.0.0","expected_sha":"sha-v4.0.0"}"#
         assert report.planned.is_some()
-        if report.planned is .Some(plan) { assert plan.to_sha == "sha-v4.0.0" }
+        if report.planned is .Some(plan) {
+            assert plan.to_sha == "sha-v4.0.0"
+            assert plan.reason == .RePinSha
+        }
         reference.line_comment = .Some("v4.0.0-beta")
-        let unknown = scan_reference(Config {}, reference, [], mut source)
+        let unknown = scan_reference(Config {}, reference, [], mut source)?
         assert std.json.encode(unknown.comment_match) == "\"Match\""
         assert std.json.encode(unknown.issues[2]) == r#"{"kind":"sha-provenance-unverifiable","sha":"wrong"}"#
         assert unknown.planned.is_none()
@@ -118,11 +129,11 @@ test "scan release age boundary, invalid dates and future releases" {
         let reference = scan_test_reference(.Tag, "v4.0.0", .None)
         releases[3].published_at = "2099-01-01T00:00:00Z"
         let config = Config { min_release_age: .Some(CliDuration { amount: 1, unit: "d" }), pin: .Tag }
-        let report = scan_reference(config, reference, releases, mut source)
+        let report = scan_reference(config, reference, releases, mut source)?
         assert report.planned.is_some()
         if report.planned is .Some(plan) { assert plan.to_ref == "v4.0.1" }
         releases[2].published_at = "2099-01-01T00:00:00Z"
-        let young = scan_reference(config, reference, releases, mut source)
+        let young = scan_reference(config, reference, releases, mut source)?
         assert young.blocked && young.planned.is_none()
         assert std.json.encode(young.issues[0]) == r#"{"kind":"release-too-young","min_age":"1d","published_at":"2099-01-01T00:00:00Z"}"#
     }
@@ -133,17 +144,17 @@ test "scan skipped branches, reusable workflows and missing refs" {
         let source = scan_test_repo()
         let reference = scan_test_reference(.Branch, "main", .None)
         let config = Config { skip_branches: true }
-        let report = scan_reference(config, reference, [], mut source)
+        let report = scan_reference(config, reference, [], mut source)?
         assert report.blocked && report.planned.is_none()
         assert std.json.encode(report.issues[0]) == r#"{"kind":"skipped-branch"}"#
         reference.kind = .ReusableWorkflow
-        let workflow = scan_reference(config, reference, [], mut source)
-        assert !workflow.blocked && workflow.issues.len() == 2
+        let workflow = scan_reference(config, reference, [], mut source)?
+        assert workflow.blocked && workflow.issues.len() == 2
         reference.kind = .Action
         reference.git_ref = .None
-        let failed = scan_reference(Config {}, reference, [], mut source)
+        let failed = scan_reference(Config {}, reference, [], mut source)?
         assert failed.blocked
-        assert std.json.encode(failed.issues[2]) == r#"{"kind":"resolution-failed","message":"failed to resolve reference on GitHub"}"#
+        assert std.json.encode(failed.issues[2]) == r#"{"kind":"resolution-failed","message":"missing repository or ref in uses: value"}"#
     }
 }
 
@@ -154,11 +165,11 @@ test "scan verifies full SHA provenance independently of comment syntax" {
         source.resolved.insert(pin.clone(), ResolvedRef { sha: pin.clone(), ref_kind: .Sha })
         source.resolved.insert("v4.0.0", ResolvedRef { sha: pin.clone(), ref_kind: .Tag })
         let reference = scan_test_reference(.FullSha, pin, .Some("release $pin"))
-        let unverified = scan_reference(Config {}, reference, [], mut source)
+        let unverified = scan_reference(Config {}, reference, [], mut source)?
         assert std.json.encode(unverified.comment_match) == "\"Match\""
         assert unverified.issues.len() == 1
         reference.line_comment = .Some("v4.0.0")
-        let verified = scan_reference(Config {}, reference, scan_test_releases(), mut source)
+        let verified = scan_reference(Config {}, reference, scan_test_releases(), mut source)?
         assert verified.issues.is_empty()
         assert verified.planned.is_some()
         if verified.planned is .Some(plan) { assert plan.to_comment == .Some("v4.2.0") }

@@ -1,0 +1,84 @@
+namespace actioneer
+
+// A floating pin can be ahead of the age gate. Identify its actual release
+// before moving it; guessing a baseline could downgrade the workflow.
+priv fn line_target(config: Config, mut source: ScanRepo, releases: Vec<ScanRelease>, line: VersionLine, sha: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError, LookupFailure } {
+    let .Some(latest) = latest_on_line(releases, line) else { return .None }
+    let target = scan_resolve(config, mut source, latest)?
+    if std.text.eq_ignore_ascii_case(target.sha, sha) { return .Some(latest) }
+    let prefix = if line.minor is .Some(m) { "${line.major}.$m" } else { "${line.major}" }
+    let key = "$prefix:${std.text.ascii_lower_str(sha)}"
+    if !source.versions.contains(key) {
+        for item in releases {
+            if !on_version_line(line, item.version) { continue }
+            let resolved = scan_resolve(config, mut source, item.tag)?
+            let found = "$prefix:${std.text.ascii_lower_str(resolved.sha)}"
+            if !source.versions.contains(found) { source.versions.insert(found.clone(), .Some(item.version.clone())) }
+            if key == found { break }
+        }
+        if !source.versions.contains(key) { source.versions.insert(key.clone(), .None) }
+    }
+    let .Some(.Some(current)) = source.versions.lookup(key) else { return .None }
+    let level: UpdateLevel = if line.minor.is_some() || config.update == .Patch { .Patch } else { .Minor }
+    newer_release(releases, current, level)
+}
+
+priv fn pin_as_sha(config: Config, reference: ActionReference) -> bool {
+    config.pin == .Sha || (config.pin == .Auto && scan_is_sha(reference))
+}
+
+// A missing or mismatched alias falls back to the exact release. Other errors block the plan.
+priv fn verified_alias(config: Config, mut source: ScanRepo, catalog: ReleaseCatalog, line: VersionLine) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError, LookupFailure } {
+    let .Some((tag, alias)) = next_line(catalog.stable, line, config.update) else { return .None }
+    if catalog.ineligible.contains(alias) { return .Some(tag) }
+    let target = scan_resolve(config, mut source, tag)?
+    let actual = scan_resolve(config, mut source, alias) catch {
+        LookupFailure { unavailable: true, .. } => return .Some(tag),
+        _ => ?,
+    }
+    if std.text.eq_ignore_ascii_case(target.sha, actual.sha) { .Some(alias) } else { .Some(tag) }
+}
+
+priv fn propose_update(
+    config: Config, reference: ActionReference, pin: WrittenPin, catalog: ReleaseCatalog, mut source: ScanRepo,
+    sha: str, mismatch: bool
+) -> Option<Plan> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError, LookupFailure } {
+    let candidate = match pin.version {
+        .Unknown => return .None,
+        .Exact(_) if mismatch => exact_release(catalog.stable, pin.tag),
+        .Exact(current) => {
+            let newer = newer_release(catalog.stable, current, config.update)
+            if newer.is_none() && pin_as_sha(config, reference) && reference.pin_kind != .FullSha {
+                exact_release(catalog.stable, pin.tag)
+            } else { newer }
+        },
+        .Floating(line) if config.pin == .Auto && reference.pin_kind == .Tag =>
+            verified_alias(config, mut source, catalog, line)?,
+        .Floating(line) => line_target(config, mut source, catalog.stable, line, sha)?,
+    }
+    let .Some(tag) = candidate else { return .None }
+    let target = scan_resolve(config, mut source, tag)?
+    scan_plan(config, reference, tag, target.sha, sha, mismatch)
+}
+
+priv fn scan_plan(config: Config, reference: ActionReference, tag: str, sha: str, current_sha: str, mismatch: bool) -> Option<Plan> {
+    let pin_sha = pin_as_sha(config, reference)
+    let from = reference.git_ref ?? reference.raw.clone()
+    let to = if pin_sha { sha.clone() } else { tag.clone() }
+    let same = std.text.eq_ignore_ascii_case(sha, current_sha)
+    let reason: PlanReason = if mismatch { .RePinSha }
+        else if same && pin_sha && reference.pin_kind != .FullSha { .PinToSha }
+        else if same { .AlreadyUpToDate }
+        else { .SemverBump { level: config.update } }
+    let plan = Plan {
+        from_ref: from.clone(), to_ref: to, from_version: .Some(scan_written_pin(reference)),
+        to_sha: sha.clone(), to_comment: if pin_sha { .Some(tag.clone()) } else { .None }, reason
+    }
+    if from == plan.to_ref {
+        let .Some(text) = target_comment(reference, plan) else { return .None }
+        if reference.line_comment == .Some(text) { return .None }
+    }
+    .Some(plan)
+}

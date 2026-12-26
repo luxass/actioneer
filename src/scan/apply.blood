@@ -1,0 +1,179 @@
+namespace actioneer
+
+@derive(std.Json)
+priv struct AppliedChange {
+    pub workflow_path: str
+    pub line: u64
+    pub action: str
+    pub from: str
+    pub to: str
+}
+
+@derive(std.Json)
+priv struct ApplyFailure {
+    pub workflow_path: str
+    pub line: u64
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct ApplyReport {
+    pub dry_run: bool
+    pub applied: Vec<AppliedChange> = []
+    pub failures: Vec<ApplyFailure> = []
+}
+
+priv struct FileUpdates {
+    targets: Vec<u64> = []
+    claims: Map<u64, u64> = Map.new()
+}
+
+/// Return replacement comment text, or None to keep the original bytes.
+/// The plan determines the pin style, which can differ between rows in auto mode.
+priv fn target_comment(reference: ActionReference, plan: Plan) -> Option<str> {
+    let note = reference.line_comment ?? ""
+    if comment_version(reference) is .Some(old) {
+        let tag = plan.to_comment ?? plan.to_ref
+        if tag == old { return .None }
+        return .Some("$tag${note[old.len()..note.len()]}")
+    }
+    let .Some(tag) = plan.to_comment else { return .None }
+    if note.is_empty() { .Some(tag.clone()) } else { .Some("$tag $note") }
+}
+
+priv fn patch_line(mut lines: Vec<str>, row: Row) -> bool {
+    let number = row.reference.line ?? 0
+    if number == 0 || number > lines.len() { return false }
+    let raw = row.reference.raw
+    let at = raw.rfind("@") ?? raw.len()
+    let target = "${raw[0..at]}@${row.plan.to_ref}"
+    let comment = target_comment(row.reference, row.plan)
+    let .Some(updated) = rewrite_uses(lines[number - 1], raw, target, comment) else { return false }
+    lines[number - 1] = updated
+    true
+}
+
+priv fn apply_failure(row: Row, message: str) -> ApplyFailure {
+    ApplyFailure { workflow_path: row.path.clone(), line: row.reference.line ?? 0, message: message.clone() }
+}
+
+// A script or another job can contain the exact same text. Use the freshly
+// parsed reference, not the step index, which can shift when earlier steps change.
+priv fn apply_one_line(
+    mut lines: Vec<str>, current: Map<u64, ActionReference>, updates: FileUpdates, row: Row
+) -> Result<(), str> {
+    let line = row.reference.line ?? 0
+    if line == 0 { return .Err("invalid line number $line") }
+    if (updates.claims.lookup(line) ?? 0) > 1 { return .Err("multiple references for line $line") }
+    if line > lines.len() || (line == lines.len() && lines[line - 1].is_empty()) {
+        return .Err("line $line no longer exists")
+    }
+    if current.get_view(line) is .Some(found) && found.job_id == row.reference.job_id && found.raw == row.reference.raw {
+        if found.line_comment != row.reference.line_comment { return .Err("comment on line $line changed since scan") }
+        if !patch_line(mut lines, row) { return .Err("cannot safely rewrite line $line") }
+        return .Ok(())
+    }
+    if engine_split_uses(lines[line - 1]).is_none() { return .Err("line $line is not a uses: line") }
+    .Err("line $line changed since scan (expected ${std.json.encode(row.reference.raw)})")
+}
+
+// Reparse the result too: a new pin must not change the YAML structure or
+// turn part of the replacement into a comment.
+priv fn verify_updates(updated: str, rows: Vec<Row>, targets: Map<u64, u64>) -> bool {
+    let .Ok(document) = parse_workflow(updated) else { return false }
+    let verified: u64 = 0
+    for ref in document.references {
+        let .Some(line) = ref.line else { continue }
+        let .Some(index) = targets.lookup(line) else { continue }
+        let row = rows[index]
+        if ref.job_id != row.reference.job_id || ref.git_ref != .Some(row.plan.to_ref.clone()) { return false }
+        let expected = target_comment(row.reference, row.plan)
+        if expected.is_none() { expected = row.reference.line_comment.clone() }
+        if ref.line_comment != expected { return false }
+        verified += 1
+    }
+    verified == targets.len()
+}
+
+priv fn apply_file(path: str, rows: Vec<Row>, updates: FileUpdates, config: Config) -> Result<ApplyReport, str> needs { std.sys.Fs } {
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("cannot read workflow: $path"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in workflow: $path"),
+    }
+    let document = parse_workflow(source)?
+    let current: Map<u64, ActionReference> = Map.new()
+    for reference in move document.references {
+        if reference.line is .Some(line) { current.insert(line, move reference) }
+    }
+
+    // Splitting on LF alone leaves each CR, trailing space and final empty
+    // part in place. Joining on LF restores exactly the original terminators.
+    let lines = source.split("\n")
+    let targets: Map<u64, u64> = Map.new()
+    let report = ApplyReport { dry_run: config.dry_run }
+    for index in updates.targets {
+        let row = rows[index]
+        if apply_one_line(mut lines, current, updates, row) is .Err(message) {
+            report.failures.push(apply_failure(row, message))
+            continue
+        }
+        let line = row.reference.line ?? 0
+        let _ = current.remove(line)
+        targets.insert(line, index)
+        report.applied.push(AppliedChange {
+            workflow_path: path.clone(), line, action: row.reference.raw.clone(),
+            from: row.from_label.clone(), to: row.to_label.clone()
+        })
+    }
+    if report.applied.is_empty() { return .Ok(move report) }
+    let updated = std.text.join(lines, "\n")
+    if !verify_updates(updated, rows, targets) {
+        return .Err("updated YAML does not match the selected references")
+    }
+    if !config.dry_run {
+        let metadata = std.sys.Fs.stat(path) ?? return .Err("cannot stat workflow: $path")
+        if metadata.kind != .File { return .Err("not a regular workflow file: $path") }
+        let latest = std.sys.Fs.read_text(path) ?? return .Err("cannot reread workflow: $path")
+        if latest != source { return .Err("workflow changed during apply") }
+        // SystemFs.write (unlike Fs.write_atomic) stages an exclusive 0600
+        // sibling, restores the original 0777 permission bits and renames it.
+        std.sys.write_text(path, updated) ?? return .Err("cannot write workflow: $path")
+    }
+    .Ok(move report)
+}
+
+/// Apply selected row indices in path order. A stale target fails independently;
+/// a file error fails all its targets without undoing previously written files.
+priv fn apply_updates(rows: Vec<Row>, selected: Vec<u64>, config: Config) -> ApplyReport needs { std.sys.Fs } {
+    let report = ApplyReport { dry_run: config.dry_run }
+    if selected.is_empty() { return report }
+    let files: Map<str, FileUpdates> = Map.new()
+    for index in selected {
+        let slot = files.ensure_str(rows[index].path, FileUpdates {})
+        files.with_value_mut(slot) { mut file => file.targets.push(index) }
+    }
+    // Even an unselected row makes a second claim on the same line ambiguous.
+    for row in rows {
+        let .Some(slot) = files.index_of_opt(row.path) else { continue }
+        let .Some(line) = row.reference.line else { continue }
+        files.with_value_mut(slot) { mut file =>
+            let count = file.claims.lookup(line) ?? 0
+            file.claims.insert(line, count + 1)
+        }
+    }
+    let paths = files.keys()
+    paths.sort()
+    for path in paths {
+        let .Some(file) = files.get_view(path) else { continue }
+        match apply_file(path, rows, file, config) {
+            .Ok(changes) => {
+                for change in move changes.applied { report.applied.push(move change) }
+                for failure in move changes.failures { report.failures.push(move failure) }
+            },
+            .Err(message) => {
+                for index in file.targets { report.failures.push(apply_failure(rows[index], message)) }
+            },
+        }
+    }
+    report
+}

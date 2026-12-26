@@ -3,6 +3,10 @@ zig-cache/
 zig-out/
 zig-pkg/
 target/
+.blood/
+/actioneer
+/actioneer.exe
+__pycache__/
 
 # Local build/distribution outputs
 dist/

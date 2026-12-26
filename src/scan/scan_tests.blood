@@ -173,7 +173,8 @@ test "scan verifies full SHA provenance independently of comment syntax" {
         assert verified.issues.is_empty()
         assert verified.planned.is_some()
         if verified.planned is .Some(plan) { assert plan.to_comment == .Some("v4.2.0") }
-        assert scan_failure_reason("transport: secret") == "GitHub API request failed"
+        let error = scan_lookup_error("test", GithubError { kind: .Http, message: "private response" })?
+        assert error.message == "test: GitHub API request failed"
     }
 }
 

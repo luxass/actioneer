@@ -165,11 +165,16 @@ test "composite_actions_are_scanned_once_and_explicit_targets_never_expand" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let manifest = "runs:\n  using: composite\n  steps:\n    - uses: ./tools/build\n    - uses: org/tools/lint@v4.1.0\n"
-        let paths: Vec<str> = ["action.yml", ".github/actions/check/action.yml", "tools/build/action.yaml", "tools/lint/action.yml"]
-        for path in paths {
+        let files: Vec<(str, str)> = [
+            ("action.yml", manifest.clone()),
+            (".github/actions/check/action.yml", manifest.clone()),
+            ("tools/build/action.yaml", manifest.replace("./tools/build", "./tools/lint")),
+            ("tools/lint/action.yml", manifest),
+        ]
+        for (path, prior) in files {
             let file = dir.join(path)?
             std.sys.Fs.make_dir_all(std.path.parent(file)?)?
-            std.sys.write_text(file, if path == "tools/build/action.yaml" { manifest.replace("./tools/build", "./tools/lint") } else { manifest.clone() })?
+            std.sys.write_text(file, prior)?
         }
         // Warm the cache, then run default discovery in the isolated process cwd.
         let _ = fleet_scan(root, fleet_routes()?, Config {})?.value()?
@@ -177,11 +182,10 @@ test "composite_actions_are_scanned_once_and_explicit_targets_never_expand" {
         assert audit.get("workflows")?.as_u64() == .Some(5) && audit.get("planned")?.as_u64() == .Some(5)
         let scoped = fleet_cli(root, ["update", ".github/workflows", "--apply"], 0)?
         assert scoped.get("applied")?.len() == 1
-        for path in paths { assert std.sys.Fs.read_text(dir.join(path)?)?.contains("@v4.1.0") }
+        for (path, prior) in files { assert std.sys.Fs.read_text(dir.join(path)?)? == prior }
         let applied = fleet_cli(root, ["update", "--pin", "auto", "--apply"], 0)?
         assert applied.get("applied")?.len() == 4
-        for path in paths {
-            let prior = if path == "tools/build/action.yaml" { manifest.replace("./tools/build", "./tools/lint") } else { manifest.clone() }
+        for (path, prior) in files {
             assert std.sys.Fs.read_text(dir.join(path)?)? == prior.replace("v4.1.0", "v4.2.0")
         }
         assert fleet_cli(root, ["update", "--pin", "auto"], 0)?.encode() == "[]"

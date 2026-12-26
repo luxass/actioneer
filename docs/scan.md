@@ -184,4 +184,3 @@ Exit code: `audit` returns non-zero when `stats.issues > 0`.
 
 - Reusable-workflow updates
 - Async parallel GitHub fetches
-- Release list cache TTL enforcement

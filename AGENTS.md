@@ -63,7 +63,7 @@ Config file: `.github/actioneer.toml` (optional; defaults apply). CLI flags over
 ### Implemented
 
 - Workflow discovery + engine parse (actions, reusable workflows, docker, local)
-- GitHub ref resolution + release listing + disk cache
+- GitHub ref resolution and release listing with a one-hour online cache and offline reuse
 - Audit: mutable branch, short SHA, not SHA-pinned, comment mismatch, min-release-age, secondary refs, resolution failures
 - Update planner: semver bump (major/minor/patch), skip-branches, pin sha/tag
 - Apply with on-disk line verification; CLI and TUI paths
@@ -75,7 +75,7 @@ Config file: `.github/actioneer.toml` (optional; defaults apply). CLI flags over
 - Reusable-workflow updates (audit only today)
 - Composite `action.yml` parsing
 - Async parallel GitHub fetches
-- Cache TTL enforcement / `cache clear` command
+- `cache clear` command
 - Rate-limit retry/backoff
 - Non-`v`-prefixed tag heuristic
 - TUI: scrollbar, `?` help, mouse

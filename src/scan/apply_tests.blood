@@ -1,0 +1,270 @@
+namespace actioneer
+
+// tests/apply.rs. Use the same seven-line workflow and plan as the Rust tests.
+priv fn checkout_workflow(pin: str) -> str {
+    "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@$pin\n"
+}
+
+priv fn checkout_bump(scanned: str, plan: Plan, config: Config) -> ApplyReport needs { std.sys.Fs, std.r#test.Asserts } {
+    let path = ".github/workflows/ci.yml"
+    let document = parse_workflow(scanned)
+    assert document.is_ok()
+    let .Ok(workflow) = document else { return ApplyReport { dry_run: config.dry_run } }
+    assert workflow.references.len() == 1
+    let row = update_row(path, workflow.references[0], plan, config)
+    assert row.reference.line == .Some(7)
+    apply_updates([row], [0], config)
+}
+
+priv fn checkout_tag_plan() -> Plan {
+    Plan {
+        from_ref: "v4.1.0", to_ref: "v4.2.0", from_version: .Some("v4.1.0"),
+        to_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", to_comment: .None,
+        reason: .SemverBump { level: .Minor }
+    }
+}
+
+priv fn write_checkout_workflow(content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".github/workflows")?
+    std.sys.write_text(".github/workflows/ci.yml", content)?
+}
+
+test "apply_tag_bump_rewrites_uses_line" {
+    provide { std.sys.MemFs } {
+        let source = checkout_workflow("v4.1.0")
+        write_checkout_workflow(source)?
+        let report = checkout_bump(source, checkout_tag_plan(), Config { pin: .Tag })
+        assert report.applied.len() == 1
+        assert report.failures.is_empty()
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == checkout_workflow("v4.2.0")
+    }
+}
+
+test "apply_sha_bump_updates_comment" {
+    provide { std.sys.MemFs } {
+        let old_sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        let new_sha = "df4cb1c069e1874edd31b4311f1884172cec0e10"
+        let source = checkout_workflow("$old_sha # v4.2.0")
+        write_checkout_workflow(source)?
+        let plan = Plan {
+            from_ref: old_sha, to_ref: new_sha.clone(), from_version: .Some("v4.2.0"),
+            to_sha: new_sha.clone(), to_comment: .Some("v4.3.0"), reason: .SemverBump { level: .Minor }
+        }
+        let report = checkout_bump(source, plan, Config {})
+        assert report.applied.len() == 1
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == checkout_workflow("$new_sha # v4.3.0")
+    }
+}
+
+test "apply_dry_run_does_not_write" {
+    provide { std.sys.MemFs } {
+        let source = checkout_workflow("v4.1.0")
+        write_checkout_workflow(source)?
+        let report = checkout_bump(source, checkout_tag_plan(), Config { pin: .Tag, dry_run: true })
+        assert report.applied.len() == 1
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == source
+    }
+}
+
+test "apply_fails_when_line_changed_since_scan" {
+    provide { std.sys.MemFs } {
+        let scanned = checkout_workflow("v4.1.0")
+        let changed = checkout_workflow("v9.9.9")
+        write_checkout_workflow(changed)?
+        let report = checkout_bump(scanned, checkout_tag_plan(), Config { pin: .Tag })
+        assert report.applied.is_empty()
+        assert report.failures.len() == 1
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == changed
+    }
+}
+
+priv fn tag_bump_rows(path: str, scanned: str) -> Vec<Row> fails { NotFound } {
+    let doc = parse_workflow(scanned).value()?
+    let plan = checkout_tag_plan()
+    let rows: Vec<Row> = []
+    for reference in doc.references {
+        rows.push(update_row(path, reference, plan, Config { pin: .Tag }))
+    }
+    rows
+}
+
+priv fn apply_all_tags(rows: Vec<Row>, dry_run: bool) -> ApplyReport needs { std.sys.Fs } {
+    let selected: Vec<u64> = []
+    for i in 0..rows.len() { selected.push(i) }
+    apply_updates(rows, selected, Config { pin: .Tag, dry_run })
+}
+
+test "target_comment changes only the leading version and retains notes" {
+    let reference = engine_reference("actions/checkout@v4.1.0", "build", .None)
+    let plan = checkout_tag_plan()
+    assert target_comment(reference, plan).is_none()
+    reference.line_comment = .Some("keep this note")
+    assert target_comment(reference, plan).is_none()
+    reference.line_comment = .Some("v4.1.0-rc.1  build only")
+    assert target_comment(reference, plan) == .Some("v4.2.0  build only")
+    reference.line_comment = .Some("v4.1\tbuild only")
+    assert target_comment(reference, plan) == .Some("v4.2.0\tbuild only")
+    reference.line_comment = .Some("v4.2.0  unchanged")
+    assert target_comment(reference, plan).is_none()
+    plan.to_comment = .Some("v4.2.0")
+    plan.to_ref = plan.to_sha.clone()
+    reference.line_comment = .Some("1234 is an issue ID")
+    assert target_comment(reference, plan) == .Some("v4.2.0 1234 is an issue ID")
+    reference.line_comment = .Some("1.2.3   keep 🚀")
+    assert target_comment(reference, plan) == .Some("v4.2.0   keep 🚀")
+    reference.line_comment = .None
+    assert target_comment(reference, plan) == .Some("v4.2.0")
+}
+
+test "apply preserves composite notes and comment spacing for each planned style" {
+    provide { std.sys.MemFs } {
+        let source = "runs:\r\n  using: composite\r\n  steps:\r\n    - uses: 'org/lib@v4.1.0'    # keep this note\r\n    - uses: org/lib@v4.1.0  #  v4.1.0   keep 🚀  \r\n    - uses: org/lib@v4.1.0 # test only"
+        std.sys.write_text("action.yml", source)?
+        let rows = tag_bump_rows("action.yml", source)?
+        assert rows.len() == 3
+        let sha = rows[0].plan.to_sha.clone()
+        rows[0].plan.to_ref = sha.clone()
+        rows[0].plan.to_comment = .Some("v4.2.0")
+        let result = apply_all_tags(rows, false)
+        assert result.failures.is_empty()
+        assert result.applied.len() == 3
+        let expected = "runs:\r\n  using: composite\r\n  steps:\r\n    - uses: 'org/lib@$sha'    # v4.2.0 keep this note\r\n    - uses: org/lib@v4.2.0  #  v4.2.0   keep 🚀  \r\n    - uses: org/lib@v4.2.0 # test only"
+        assert std.sys.Fs.read_text("action.yml")? == expected
+    }
+}
+
+test "apply_rejects_stale_lines_and_comments_but_writes_valid_targets" {
+    provide { std.sys.MemFs } {
+        let scanned = """
+            jobs:
+              build:
+                steps:
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0 # v4.1.0
+                  - uses: actions/checkout@v4.1.0 # v4.1.0
+                  - uses: actions/cache@v4.1.0
+            """
+        let on_disk = """
+            jobs:
+              build:
+                steps:
+                  # - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v9.9.9
+                  - uses: actions/checkout@v4.1.0 # keep this
+                  - uses: actions/checkout@v4.1.0
+                  - uses: actions/checkout@v4.1.0 # edited
+                  - uses: actions/cache@v4.1.0
+            """
+        std.sys.write_text("ci.yml", on_disk)?
+        let rows = tag_bump_rows("ci.yml", scanned)?
+        for dry_run in [true, false] {
+            let report = apply_all_tags(rows, dry_run)
+            assert report.dry_run == dry_run
+            assert report.failures.len() == 5
+            assert report.applied.len() == 1
+            assert report.applied[0].line == 9
+            for i in 0..5 { assert report.failures[i].line == 4 + i }
+            for i in 2..5 { assert report.failures[i].message.contains("comment") }
+            if dry_run { assert std.sys.Fs.read_text("ci.yml")? == on_disk }
+        }
+        assert std.sys.Fs.read_text("ci.yml")? == on_disk.replace("cache@v4.1.0", "cache@v4.2.0")
+    }
+}
+
+test "apply_refuses_identical_text_that_is_no_longer_a_workflow_reference" {
+    provide { std.sys.MemFs } {
+        let scanned = "jobs:\n  build:\n    steps:\n      -   name: Checkout\n          uses: actions/checkout@v4.1.0\n"
+        let rows = tag_bump_rows("ci.yml", scanned)?
+        let script = scanned.replace("-   name: Checkout", "- run: |")
+        assert parse_workflow(script).value()?.references.is_empty()
+        for changed in [script, scanned.replace("build:", "publish:")] {
+            std.sys.write_text("ci.yml", changed)?
+            let report = apply_all_tags(rows, false)
+            assert report.failures.len() == 1
+            assert report.applied.is_empty()
+            assert std.sys.Fs.read_text("ci.yml")? == changed
+        }
+    }
+}
+
+test "apply_preserves_each_line_ending_and_missing_final_newline" {
+    provide { std.sys.MemFs } {
+        let mixed = "jobs:\r\n  build:\n    steps:\r\n      - uses: 'actions/checkout@v4.1.0' # v4.1.0  \r\n      - run: echo unchanged\n      - uses: actions/cache@v4.1.0\n      - uses: \"actions/checkout@v4.1.0\""
+        for content in [checkout_workflow("v4.1.0").replace("\n", "\r\n"), mixed] {
+            std.sys.write_text("ci.yml", content)?
+            let rows = tag_bump_rows("ci.yml", content)?
+            let report = apply_all_tags(rows, false)
+            assert report.failures.is_empty()
+            assert report.applied.len() == rows.len()
+            assert std.sys.Fs.read_text("ci.yml")? == content.replace("v4.1.0", "v4.2.0")
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "apply_preserves_file_permissions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/ci.yml"
+        let source = checkout_workflow("v4.1.0")
+        std.sys.write_text(path, source)?
+        let original = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move original)
+        std.os.fchmod(original.borrow().raw_fd(), 0o750)?
+        let before = std.sys.Fs.stat(path)?
+        let report = apply_all_tags(tag_bump_rows(path, source)?, false)
+        assert report.applied.len() == 1
+        assert report.failures.is_empty()
+        let after = std.sys.Fs.stat(path)?
+        assert (after.mode & 0o777) == 0o750
+        // The original file is still open. An in-place truncate would keep its identity.
+        assert before.file_id() != after.file_id()
+        assert std.sys.Fs.read_text(path)? == checkout_workflow("v4.2.0")
+    }
+}
+
+test "apply_leaves_existing_temp_files_alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/ci.yml"
+        let source = checkout_workflow("v4.1.0")
+        std.sys.write_text(path, source)?
+        let (pid, _) = std.sys.Fs.temp_seed("ci.yml")
+        let existing: Vec<str> = []
+        for i in 0..2 {
+            existing.push("${dir.path()}/.actioneer-$pid-$i.tmp")
+            existing.push(std.os.temp_name(dir.path(), "ci.yml", pid, i))
+        }
+        for file in existing { std.sys.write_text(file, "unrelated")? }
+        let report = apply_all_tags(tag_bump_rows(path, source)?, false)
+        assert report.applied.len() == 1
+        assert std.sys.Fs.read_text(path)? == checkout_workflow("v4.2.0")
+        for file in existing { assert std.sys.Fs.read_text(file)? == "unrelated" }
+        assert std.sys.Fs.list(dir.path())?.len() == existing.len() + 1
+    }
+}
+
+test "apply_rejects_ambiguous_report_lines_only_in_the_affected_workflow" {
+    provide { std.sys.MemFs } {
+        let source = checkout_workflow("v4.1.0")
+        for path in ["a.yml", "b.yml"] { std.sys.write_text(path, source)? }
+        let rows = tag_bump_rows("a.yml", source)?
+        let duplicate = rows[0].clone()
+        rows.push(move duplicate)
+        let second = tag_bump_rows("b.yml", source)?
+        rows.push(second.pop()?)
+        // Both scanned rows claim a.yml:7 even though only one was selected.
+        let report = apply_updates(rows, [0, 2], Config { pin: .Tag })
+        assert report.failures.len() == 1
+        assert report.failures[0].workflow_path == "a.yml"
+        assert report.failures[0].message == "multiple references for line 7"
+        assert report.applied.len() == 1
+        assert report.applied[0].workflow_path == "b.yml"
+        assert std.sys.Fs.read_text("a.yml")? == source
+        assert std.sys.Fs.read_text("b.yml")? == checkout_workflow("v4.2.0")
+    }
+}

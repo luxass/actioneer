@@ -1,0 +1,64 @@
+namespace actioneer
+
+// src/engine/uses_line.rs
+test "split_requires_a_standalone_key_and_a_complete_value" {
+    for line in [
+        "   # - uses: actions/checkout@v4",
+        "   - # uses: actions/checkout@v4",
+        "   - run: echo uses: actions/checkout@v4",
+        "   other-uses: actions/checkout@v4",
+        "   -uses: actions/checkout@v4",
+        "   uses:actions/checkout@v4",
+        "   uses: 'actions/checkout@v4",
+        "   uses: \"actions/checkout@v4\" extra # v4",
+        "   uses: actions/checkout@v4# v4",
+        "   uses: 'actions/checkout@v4'# v4",
+    ] {
+        assert engine_split_uses(line).is_none()
+    }
+    assert engine_match_uses("uses: o/r@ref#1", "o/r@ref#1").is_none()
+    assert engine_split_uses("uses: \"\"").is_none()
+    assert engine_split_uses("uses: # missing").is_none()
+}
+
+test "split_keeps_spacing_and_quoted_hashes" {
+    let line = "  -   uses:  'owner/repo@ref#1'  #  tag  "
+    let parts = engine_split_uses(line).get()?
+    assert parts.quoted
+    assert line[0..parts.start] == "  -   uses:  '"
+    assert line[parts.start..parts.end] == "owner/repo@ref#1"
+    assert line.byte(parts.end) == '\''
+    assert engine_line_comment(line, parts) == .Some("tag")
+    assert rewrite_uses("-\tuses:\to/r@v1", "o/r@v1", "o/r@v2", .None) == .Some("-\tuses:\to/r@v2")
+}
+
+test "split_unquoted_with_comment" {
+    let line = "        uses: actions/checkout@v4 # v4.2.0"
+    let .Some(parts) = engine_match_uses(line, "actions/checkout@v4") else { assert false; return }
+    assert !parts.quoted
+    assert line[0..parts.start] == "        uses: "
+    assert line[parts.start..parts.end] == "actions/checkout@v4"
+    assert engine_line_comment(line, parts) == .Some("v4.2.0")
+    assert line[parts.end..line.len()] == " # v4.2.0"
+}
+
+test "join_preserves_indent_and_comment" {
+    let line = "      - uses: actions/checkout@v4 # v4"
+    let rebuilt = rewrite_uses(line, "actions/checkout@v4", "actions/checkout@v4.2.0", .Some("v4.2.0"))
+    assert rebuilt == .Some("      - uses: actions/checkout@v4.2.0 # v4.2.0")
+}
+
+test "rewrite preserves comment spacing and fills an empty hash in place" {
+    let quoted = "  - uses: \"o/r@v1\"\t #\t  v1  note 🚀  \r\n"
+    assert rewrite_uses(quoted, "o/r@v1", "o/r@v2.0.0", .Some("v2.0.0  note 🚀")) == .Some(quoted.replace("v1", "v2.0.0"))
+    assert rewrite_uses("uses: o/r@v1   #  \t", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("uses: o/r@v2   # v2  \t")
+    assert rewrite_uses("uses: o/r@v1   #  \t", "o/r@v1", "o/r@v2", .None) == .Some("uses: o/r@v2   #  \t")
+    assert rewrite_uses("uses: o/r@v1  #v1", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("uses: o/r@v2  #v2")
+}
+
+test "split_sha_with_tag_comment" {
+    let line = "        uses: actions/checkout@aaaa # v6.0.3"
+    let .Some(parts) = engine_match_uses(line, "actions/checkout@aaaa") else { assert false; return }
+    assert line[parts.start..parts.end] == "actions/checkout@aaaa"
+    assert engine_line_comment(line, parts) == .Some("v6.0.3")
+}

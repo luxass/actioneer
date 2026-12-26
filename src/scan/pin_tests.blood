@@ -1,0 +1,37 @@
+namespace actioneer
+
+// src/scan/pin.rs
+test "classify_major_only_and_full_semver" {
+    assert version_line("v4") == .Some(VersionLine { major: 4 })
+    assert version_line("v4.1") == .Some(VersionLine { major: 4, minor: .Some(1) })
+    for tag in ["v4.", "v4.1.0-rc.2", "4.1.0", "v4.1.2.3", "vnext"] {
+        assert version_line(tag).is_none() && scan_stable_version(tag).is_none()
+    }
+    assert scan_stable_version("v4.2.0") == .Some(semver.Version.new(4, 2, 0))
+}
+
+test "baseline_from_written_pin" {
+    let reference = checkout_reference(.Tag, "v4.1.0", .None)
+    assert scan_stable_version(scan_written_pin(reference)) == .Some(semver.Version.new(4, 1, 0))
+}
+
+priv fn scan_tag_plan(from: str) -> Plan {
+    Plan {
+        from_ref: from.clone(), to_ref: "v4.2.0", from_version: .Some(from.clone()),
+        to_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", to_comment: .None,
+        reason: .SemverBump { level: .Minor }
+    }
+}
+
+test "would_change_normalizes_major_only_tag" {
+    let reference = checkout_reference(.Tag, "v4", .None)
+    let config = Config { pin: .Tag }
+    let planned = scan_tag_plan("v4")
+    let change = scan_plan(config, reference, planned.to_ref, planned.to_sha, planned.to_sha, false).get()?
+    assert change.from_ref == planned.from_ref
+    assert change.to_ref == planned.to_ref
+    let row = update_row(".github/workflows/ci.yml", reference, planned, config)
+    let lines: Vec<str> = ["", "", "", "", "", "", "", "", "", "      - uses: actions/checkout@v4"]
+    assert patch_line(mut lines, row)
+    assert lines[9] == "      - uses: actions/checkout@v4.2.0"
+}

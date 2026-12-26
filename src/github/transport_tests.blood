@@ -1,0 +1,89 @@
+namespace actioneer
+
+// src/github/mod.rs
+priv layer GithubNoTokenEnv: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        assert name != "GITHUB_TOKEN"
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+test "offline_and_custom_clients_do_not_resolve_credentials" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        provide { GithubNoTokenEnv } {
+            let offline = Config { offline: true }
+            let result = try github_list_releases(offline, "o", "r")
+            assert result.err().get()?.message == github_offline_error().message
+            let config = Config { github_api: .Some("http://127.0.0.1:8080/") }
+            let api = github_api(config)?
+            let cmd = github_curl_command(api, "o/r")
+            assert cmd.args.contains("http://127.0.0.1:8080/repos/o/r")
+            assert cmd.args.contains("--noproxy") && cmd.args.contains("*")
+            assert !cmd.args.contains("--location") && !cmd.args.contains("-L")
+            assert cmd.args.contains("--max-time") && cmd.timeout_ns > 0
+        }
+    }
+}
+
+test "a scan looks up credentials lazily and shares both authenticated and anonymous results" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        for value in ["fixture", ""] {
+            let token = std.sync.Mutex.new<Option<str>>(.None)
+            defer { let _ = std.sync.Mutex.into_inner(move token) }
+            let auth = GithubAuth.Shared(token)
+            let fixture = Config { github_api: .Some("http://127.0.0.1:8080") }
+            assert github_api(fixture, auth)? is .Fixture { .. }
+            assert token.with { mut slot => slot.is_none() }
+            std.sys.Env.Test.set("GITHUB_TOKEN", value)
+            let .GitHub { token: first } = github_api(Config {}, auth)? else { assert false; return }
+            assert first == value
+            provide { GithubNoTokenEnv } {
+                let .GitHub { token: second } = github_api(Config {}, auth)? else { assert false; return }
+                assert second == first
+                assert github_api(fixture, auth)? is .Fixture { .. }
+            }
+        }
+    }
+}
+
+test "custom_endpoint_rejects_embedded_credentials" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        let config = Config { github_api: .Some("http://user:token@127.0.0.1:8080") }
+        let result = try github_api(config)
+        assert result.err().get()?.message == "invalid GitHub data: credentials in the API URL are not allowed"
+    }
+}
+
+test "GitHub default endpoint sends credentials only on curl stdin" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "ghp_from_env")
+        let cmd = github_curl_command(github_api(Config {})?, "o/r")
+        assert cmd.args[0] == "-q"
+        assert cmd.args.contains("@-")
+        assert cmd.args.contains("=https")
+        assert cmd.args.contains("https://api.github.com/repos/o/r")
+        for arg in cmd.args { assert !arg.contains("ghp_from_env") }
+    }
+}
+
+test "resolve_github_token_reads_env" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "ghp_from_env")
+        assert github_token() == "ghp_from_env"
+    }
+}
+
+test "resolve_github_token_trims_env" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "  ghp_trimmed  \n")
+        assert github_token() == "ghp_trimmed"
+    }
+}
+
+test "resolve_github_token_ignores_empty_env" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "   ")
+        assert github_token().is_empty()
+    }
+}

@@ -1,0 +1,199 @@
+namespace actioneer
+
+// src/engine/parse.rs
+test "unlocatable_reference_does_not_hide_later_repeated_uses" {
+    let source = "jobs:\n  test:\n    steps:\n      - { uses: actions/cache@v4 }\n      - uses: actions/checkout@v4 # first\r\n      - name: Again\n        uses: 'actions/checkout@v4' # second"
+    let doc = parse_workflow(source).value()?
+    let refs = doc.references
+    assert refs.len() == 3
+    assert refs[0].line.is_none()
+    assert refs[0].line_comment.is_none()
+    assert refs[1].line == .Some(5)
+    assert refs[1].line_comment == .Some("first")
+    assert refs[2].line == .Some(7)
+    assert refs[2].line_comment == .Some("second")
+}
+
+test "source_positions_distinguish_flow_mappings_scripts_and_repeated_values" {
+    let source = """
+        jobs:
+          test:
+            steps:
+              - { uses: actions/cache@v4 }
+              - uses: actions/cache@v4 # real
+              - run: |
+                  uses: actions/checkout@v4
+              - uses: actions/checkout@v4
+              - uses: actions/setup-node@v4
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 4
+    assert doc.references[0].line.is_none()
+    assert doc.references[1].line == .Some(5)
+    assert doc.references[1].line_comment == .Some("real")
+    assert doc.references[2].line == .Some(8)
+    assert doc.references[3].line == .Some(9)
+}
+
+test "shared YAML anchors have no unique uses line" {
+    let source = """
+        jobs:
+          build:
+            steps:
+              - &checkout
+                uses: actions/checkout@v4 # shared
+              - *checkout
+              - uses: actions/checkout@v4 # independent
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 3
+    for i in 0..2 {
+        assert doc.references[i].raw == "actions/checkout@v4"
+        assert doc.references[i].line.is_none()
+        assert doc.references[i].line_comment.is_none()
+    }
+    assert doc.references[2].line == .Some(7)
+    assert doc.references[2].line_comment == .Some("independent")
+}
+
+test "decoded scalars and unrelated keys cannot claim another reference's source position" {
+    let source = """
+        name: Café
+        jobs:
+          build:
+            steps:
+              - uses: "actions/checkout@v\\x34"
+              - uses: |-
+                  actions/checkout@v4
+              - run: echo ok
+                with:
+                  uses: actions/checkout@v4 # unrelated
+              - uses: "actions/checkout@v4" # step
+            uses: actions/checkout@v4 # job
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 4
+    for r in doc.references { assert r.raw == "actions/checkout@v4" }
+    assert doc.references[0].step_index.is_none()
+    assert doc.references[0].line == .Some(12)
+    assert doc.references[0].line_comment == .Some("job")
+    assert doc.references[1].line.is_none()
+    assert doc.references[2].line.is_none()
+    assert doc.references[3].line == .Some(11)
+    assert doc.references[3].line_comment == .Some("step")
+}
+
+test "engine preserves document order, step indices and repeated source lines" {
+    let source = "name: CI\non: push\njobs:\n  z:\n    name: Build\n    steps:\n      - run: echo ok\n      - name: Checkout\n        uses: 'actions/checkout@v4' # v4\n  a:\n    steps:\n      - uses: actions/checkout@v4 #\n"
+    let .Ok(workflow) = parse_workflow(source) else { assert false; return }
+    assert workflow.name == .Some("CI")
+    assert workflow.references.len() == 2
+    let first = workflow.references[0]
+    assert first.job_id == "z"
+    assert first.job_name == .Some("Build")
+    assert first.step_index == .Some(1)
+    assert first.step_name == .Some("Checkout")
+    assert first.raw == "actions/checkout@v4"
+    assert first.owner == .Some("actions")
+    assert first.repo == .Some("checkout")
+    assert first.git_ref == .Some("v4")
+    assert first.subpath.is_none()
+    assert first.kind == .Action
+    assert first.pin_kind == .Tag
+    assert first.line == .Some(9)
+    assert first.line_comment == .Some("v4")
+    let second = workflow.references[1]
+    assert second.job_id == "a"
+    assert second.job_name.is_none()
+    assert second.step_name.is_none()
+    assert second.line == .Some(12)
+    assert second.line_comment.is_none()
+}
+
+test "engine classifies reusable workflows, nested actions, local paths and Docker digests" {
+    let source = "jobs:\n  deploy:\n    uses: org/tools/.github/workflows/release.yaml@main\n  local:\n    uses: ./.github/workflows/local.yml\n  build:\n    steps:\n      - uses: ../action@v1\n      - uses: docker://ghcr.io/a/b@sha256:abcd\n      - uses: org/tools/path/to/action@feature/x@y\n      - uses: malformed\n"
+    let .Ok(workflow) = parse_workflow(source) else { assert false; return }
+    assert workflow.name.is_none()
+    let refs = workflow.references
+    assert refs.len() == 6
+    assert refs[0].kind == .ReusableWorkflow
+    assert refs[0].pin_kind == .Branch
+    assert refs[0].owner == .Some("org")
+    assert refs[0].repo == .Some("tools")
+    assert refs[0].subpath == .Some(".github/workflows/release.yaml")
+    assert refs[0].step_index.is_none()
+    assert refs[1].kind == .ReusableWorkflow
+    assert refs[1].owner.is_none()
+    assert refs[1].pin_kind == .Unpinned
+    assert refs[2].kind == .LocalAction
+    assert refs[2].subpath == .Some("../action")
+    assert refs[2].pin_kind == .Tag
+    assert refs[3].kind == .Docker
+    assert refs[3].subpath == .Some("ghcr.io/a/b@sha256:abcd")
+    assert refs[3].git_ref.is_none()
+    assert refs[3].pin_kind == .Unpinned
+    assert refs[4].kind == .Action
+    assert refs[4].subpath == .Some("path/to/action")
+    assert refs[4].git_ref == .Some("feature/x@y")
+    assert refs[5].owner == .Some("malformed")
+    assert refs[5].repo.is_none()
+}
+
+test "engine distinguishes short and full SHAs from tags and branches" {
+    let sha = "A81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let source = "jobs:\r\n  build:\r\n    steps:\r\n      - uses: \"actions/checkout@$sha\" # v4.2.0  \r\n      - uses: actions/cache@1bd1e32\r\n"
+    let .Ok(workflow) = parse_workflow(source) else { assert false; return }
+    assert workflow.references[0].pin_kind == .FullSha
+    assert workflow.references[0].git_ref == .Some(sha.clone())
+    assert workflow.references[0].line == .Some(4)
+    assert workflow.references[0].line_comment == .Some("v4.2.0")
+    assert workflow.references[1].pin_kind == .ShortSha
+    assert engine_pin_kind(sha[0..39]) == .ShortSha
+    assert engine_pin_kind("${sha}0") == .Branch
+    assert engine_pin_kind("abcdef") == .Branch
+    assert engine_pin_kind("abcdefg") == .Branch
+    assert engine_pin_kind("v2.0.0-rc1") == .Tag
+    assert engine_pin_kind("version") == .Branch
+    assert engine_pin_kind("1.0.0") == .Branch
+}
+
+test "engine rejects malformed YAML and incorrect workflow structure" {
+    assert parse_workflow(": bad: yaml: ][").is_err()
+    assert parse_workflow("jobs: [").is_err()
+    assert parse_workflow("jobs: []").is_err()
+    assert parse_workflow("jobs: {build: 42}").is_err()
+    assert parse_workflow("jobs: {build: {steps: {}}}").is_err()
+    assert parse_workflow("jobs: {build: {steps: [42]}}").is_err()
+    assert parse_workflow("jobs: {build: {uses: [a, b]}}").is_err()
+    assert parse_workflow("name: [one, two]").is_err()
+}
+
+test "engine ignores unrelated uses keys and accepts workflows without jobs" {
+    let .Ok(empty) = parse_workflow("name: CI\non: push\n") else { assert false; return }
+    assert empty.references.is_empty()
+    let source = "jobs:\n  build:\n    steps:\n      - run: echo ok\n        with:\n          uses: other/action@v2\n      - uses: null\n"
+    let .Ok(workflow) = parse_workflow(source) else { assert false; return }
+    assert workflow.references.is_empty()
+}
+
+test "engine rewrites single, double and plain scalars and preserves whitespace" {
+    assert rewrite_uses("  uses: \"o/r@v1\"\r", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("  uses: \"o/r@v2\" # v2\r")
+    assert rewrite_uses("- uses: o/r@v1 # old", "o/r@v1", "o/r@v2", .Some("")) == .Some("- uses: o/r@v2 # ")
+    assert rewrite_uses("uses: o/r@v1 #", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("uses: o/r@v2 # v2")
+    assert rewrite_uses("uses: 'o/r@foo#bar'", "o/r@foo#bar", "o/r@v2", .None) == .Some("uses: 'o/r@v2'")
+}
+
+test "engine verifies the full uses value before rewriting" {
+    let line = "    -  uses:   'a/b@v1'  # old \t\r\n"
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .Some("v2")) == .Some("    -  uses:   'a/b@v2'  # v2 \t\r\n")
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .None) == .Some("    -  uses:   'a/b@v2'  # old \t\r\n")
+    assert rewrite_uses(line, "a/b@v2", "a/b@v3", .None).is_none()
+    assert rewrite_uses("uses: a/b@v10", "a/b@v1", "x", .None).is_none()
+    assert rewrite_uses("# uses: a/b@v1", "a/b@v1", "x", .None).is_none()
+    assert rewrite_uses("run: echo uses: a/b@v1", "a/b@v1", "x", .None).is_none()
+    assert rewrite_uses("uses: 'a/b@v1' extra", "a/b@v1", "x", .None).is_none()
+    assert rewrite_uses("uses: a/b@v1 # note", "a/b@v1 # note", "x", .None).is_none()
+    assert rewrite_uses("uses: a/b@v1 ", "a/b@v1 ", "x", .None).is_none()
+    assert rewrite_uses("uses: a/b@v1", "a/b@v1", "x\nrun: other", .None).is_none()
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .Some("v2\rrun: other")).is_none()
+}

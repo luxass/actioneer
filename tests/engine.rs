@@ -287,6 +287,53 @@ fn job_with_only_run_steps_no_references() {
 }
 
 #[test]
+fn composite_action_steps_keep_context_and_source_positions() {
+    let yaml = indoc(
+        "
+        name: Build
+        runs:
+          using: composite
+          steps:
+            - shell: bash
+              run: |
+                uses: actions/checkout@v4 # not a step
+            - name: Checkout
+              uses: 'actions/checkout@v4' # v4.2.0
+            - uses: ./.github/actions/setup
+        ",
+    );
+    let doc = parse_workflow(&yaml).unwrap();
+    assert_eq!(doc.name.as_deref(), Some("Build"));
+    assert_eq!(doc.references.len(), 2);
+
+    let checkout = &doc.references[0];
+    assert_eq!(checkout.raw, "actions/checkout@v4");
+    assert_eq!(checkout.kind, ReferenceKind::Action);
+    assert_eq!(checkout.job_id, "runs");
+    assert_eq!(checkout.job_name, None);
+    assert_eq!(checkout.step_name.as_deref(), Some("Checkout"));
+    assert_eq!(checkout.step_index, Some(1));
+    assert_eq!(checkout.line, Some(9));
+    assert_eq!(checkout.line_comment.as_deref(), Some("v4.2.0"));
+
+    let local = &doc.references[1];
+    assert_eq!(local.kind, ReferenceKind::LocalAction);
+    assert_eq!(local.subpath.as_deref(), Some("./.github/actions/setup"));
+    assert_eq!(local.job_id, "runs");
+    assert_eq!(local.step_name, None);
+    assert_eq!(local.step_index, Some(2));
+    assert_eq!(local.line, Some(10));
+}
+
+#[test]
+fn only_composite_actions_contribute_runs_steps() {
+    for using in ["using: node20", "using: docker", ""] {
+        let yaml = format!("runs:\n  {using}\n  steps:\n    - uses: actions/checkout@v4\n");
+        assert!(parse_workflow(&yaml).unwrap().references.is_empty());
+    }
+}
+
+#[test]
 fn invalid_yaml_returns_error() {
     let result = parse_workflow(": bad: yaml: ][");
     assert!(result.is_err());

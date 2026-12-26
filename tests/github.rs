@@ -13,6 +13,11 @@ use tempfile::TempDir;
 
 // --- Helpers ---
 
+fn online_client(dir: &TempDir, server: &MockGitHub) -> GitHubClient {
+    let cache = resolve_cache_dir_with(dir.path().to_str());
+    GitHubClient::new(&Default::default(), cache).with_base_url(server.url())
+}
+
 /// Create a temp [`TempDir`] and a matching [`GitHubClient`] in offline mode.
 ///
 /// The cache directory is pre-populated by the caller before the client is used.
@@ -431,6 +436,143 @@ fn releases_use_raw_page_size_before_filtering_unpublished_entries() {
     assert_eq!(releases.len(), 2);
     assert_eq!(releases[1].tag_name, "v4.2.0");
     server.assert_requests(&[first, second]);
+}
+
+const FIRST_TAGS_PAGE: &str = "/repos/o/r/tags?per_page=100&page=1";
+const SECOND_TAGS_PAGE: &str = "/repos/o/r/tags?per_page=100&page=2";
+const TAGS: &str = r#"[
+    {"name":"v2", "commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+    {"name":"main", "commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+]"#;
+
+fn full_tag_page() -> String {
+    let tags: Vec<_> = (1..=100)
+        .map(|n| {
+            serde_json::json!({
+                "name": format!("v1.0.{n}"),
+                "commit": {"sha": format!("{n:040x}")}
+            })
+        })
+        .collect();
+    serde_json::to_string(&tags).unwrap()
+}
+
+#[test]
+fn list_tags_caches_pages_together_for_offline_tag_resolution() {
+    let server = MockGitHub::serve(&[
+        (FIRST_TAGS_PAGE, 200, &full_tag_page()),
+        (SECOND_TAGS_PAGE, 200, TAGS),
+    ]);
+    let dir = TempDir::new().unwrap();
+    let online = online_client(&dir, &server);
+    let offline = offline_client(&dir).with_base_url(server.url());
+    let tags = online.list_tags("o", "r").unwrap();
+    assert_eq!(tags.len(), 102);
+    assert_eq!(tags["v1.0.100"], format!("{:040x}", 100));
+    assert_eq!(tags["v2"], "a".repeat(40));
+    assert_eq!(tags["main"], "b".repeat(40));
+    assert_eq!(online.list_tags("o", "r").unwrap(), tags);
+    assert_eq!(offline.list_tags("o", "r").unwrap(), tags);
+
+    let pin = offline.resolve_ref("o", "r", "v2").unwrap();
+    assert_eq!(pin.sha, tags["v2"]);
+    assert_eq!(pin.ref_kind, RefKind::Tag);
+    assert_eq!(pin.published_at, None);
+    for git_ref in ["v3", "main"] {
+        assert!(matches!(
+            offline.resolve_ref("o", "r", git_ref),
+            Err(GitHubError::Offline)
+        ));
+    }
+    assert!(dir.path().join("github/o/r/tags/index.json").is_file());
+    assert!(!dir.path().join("github/o/r/refs").exists());
+    server.assert_requests(&[FIRST_TAGS_PAGE, SECOND_TAGS_PAGE]);
+}
+
+#[test]
+fn individual_tag_lookup_takes_precedence_over_the_tag_index() {
+    let tag = "/repos/o/r/git/ref/tags/v2";
+    let server = MockGitHub::serve(&[(FIRST_TAGS_PAGE, 200, TAGS), (tag, 200, LIGHTWEIGHT)]);
+    let dir = TempDir::new().unwrap();
+    let online = online_client(&dir, &server);
+    let tags = online.list_tags("o", "r").unwrap();
+    let pin = online.resolve_ref("o", "r", "v2").unwrap();
+    assert_ne!(pin.sha, tags["v2"]);
+    let offline = offline_client(&dir);
+    assert_eq!(offline.resolve_ref("o", "r", "v2").unwrap(), pin);
+    server.assert_requests(&[FIRST_TAGS_PAGE, tag]);
+}
+
+#[test]
+fn failed_tag_refresh_preserves_the_expired_index_for_offline_use() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("github/o/r/tags/index.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let old = r#"{"tags":{"v1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"fetched_at":1}"#;
+    std::fs::write(&path, old).unwrap();
+    let server = MockGitHub::serve(&[
+        (FIRST_TAGS_PAGE, 200, &full_tag_page()),
+        (SECOND_TAGS_PAGE, 429, "rate limited"),
+    ]);
+    let client = online_client(&dir, &server);
+    assert!(matches!(
+        client.list_tags("o", "r"),
+        Err(GitHubError::RateLimited)
+    ));
+    let pin = offline_client(&dir).resolve_ref("o", "r", "v1").unwrap();
+    assert_eq!(pin.sha, "a".repeat(40));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    server.assert_requests(&[FIRST_TAGS_PAGE, SECOND_TAGS_PAGE]);
+}
+
+#[test]
+fn list_tags_rejects_invalid_network_and_cached_shas() {
+    let bad = r#"[{"name":"v1","commit":{"sha":"abc1234"}}]"#;
+    let server = MockGitHub::serve(&[(FIRST_TAGS_PAGE, 200, bad)]);
+    let dir = TempDir::new().unwrap();
+    let client = online_client(&dir, &server);
+    assert!(matches!(
+        client.list_tags("o", "r"),
+        Err(GitHubError::InvalidData(_))
+    ));
+    let path = dir.path().join("github/o/r/tags/index.json");
+    assert!(!path.exists());
+
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let invalid = serde_json::json!({"tags": {"v1": "z".repeat(40)}, "fetched_at": 1});
+    std::fs::write(path, invalid.to_string()).unwrap();
+    let offline = offline_client(&dir);
+    assert!(matches!(
+        offline.list_tags("o", "r"),
+        Err(GitHubError::InvalidData(_))
+    ));
+    assert!(matches!(
+        offline.resolve_ref("o", "r", "v1"),
+        Err(GitHubError::InvalidData(_))
+    ));
+    server.assert_requests(&[FIRST_TAGS_PAGE]);
+}
+
+#[test]
+fn list_tags_stops_after_ten_full_pages_and_respects_no_cache() {
+    let paths: Vec<_> = (1..=10)
+        .map(|n| format!("/repos/o/r/tags?per_page=100&page={n}"))
+        .collect();
+    let page = full_tag_page();
+    let routes: Vec<_> = paths
+        .iter()
+        .map(|p| (p.as_str(), 200, page.as_str()))
+        .collect();
+    let server = MockGitHub::serve(&routes);
+    let (dir, client) = no_cache_client();
+    let path = dir.path().join("github/o/r/tags/index.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "unreadable JSON").unwrap();
+    let client = client.with_base_url(server.url());
+    let tags = client.list_tags("o", "r").unwrap();
+    assert_eq!(tags.len(), 100);
+    server.assert_requests(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "unreadable JSON");
 }
 
 #[test]

@@ -136,7 +136,7 @@ pub struct ReferenceReport {
     pub planned: Option<PlannedChange>,
 }
 
-/// Report for one workflow file.
+/// Report for one workflow or action manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkflowReport {
     /// Workflow path relative to the scan root.
@@ -150,7 +150,7 @@ pub struct WorkflowReport {
 /// Aggregate scan statistics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ScanStats {
-    /// Number of workflow files scanned.
+    /// Number of workflow files and action manifests scanned.
     pub workflows: usize,
     /// Total number of parsed `uses:` references.
     pub references: usize,
@@ -171,7 +171,7 @@ pub struct ScanStats {
 /// Full workspace scan result shared by audit and update commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScanReport {
-    /// Workflow reports in lexicographic path order.
+    /// Workflow and action manifest reports in lexicographic path order.
     pub workflows: Vec<WorkflowReport>,
     /// Aggregate counts for the complete scan.
     pub stats: ScanStats,

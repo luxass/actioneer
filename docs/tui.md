@@ -62,7 +62,9 @@ After the TUI closes, `src/ansi.rs` uses the same colors if stdout is a terminal
 
 ## Interactive selection
 
-Each workflow file has a header (`▾` expanded, `▸` collapsed with an item count).
+Each workflow or action manifest has a header (`▾` expanded, `▸` collapsed with an item count).
+Standard workflows show the filename. Action manifests show their directory so different `action.yml` files remain distinguishable.
+With `--pin auto` the target column shows a version for a tag and a version plus a short commit ID for a SHA.
 The cursor skips blank lines between groups and stops at either end of the list.
 All rows start unselected. The top bar shows the selected count and the total number of planned updates.
 Collapsing a group keeps its selections.

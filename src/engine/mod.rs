@@ -28,6 +28,7 @@ mod reference;
 mod uses_line;
 
 pub use parse::parse_workflow;
+pub(crate) use reference::{VersionLine, VersionPin, classify_tag};
 pub use uses_line::{
     QuoteStyle, UsesLine, join as join_uses_line, split as split_uses_line, uses_value_start,
 };
@@ -219,6 +220,17 @@ impl ActionReference {
             && (self.kind != ReferenceKind::ReusableWorkflow || self.step_index.is_none())
     }
 
+    /// A leading version in a pin comment, excluding any following notes.
+    pub(crate) fn comment_version(&self) -> Option<&str> {
+        let token = self.line_comment.as_deref()?.split_whitespace().next()?;
+        // Plain numbers can be issue IDs or dates. Only accept bare versions
+        // when they have all three components, e.g. "1.2.3".
+        let prefixed = token.strip_prefix('v');
+        // Prereleases still describe a pin even though they are not update targets.
+        let full = semver::Version::parse(prefixed.unwrap_or(token)).is_ok();
+        (full || prefixed.and_then(reference::parse_version_line).is_some()).then_some(token)
+    }
+
     /// Returns `true` for repository-local reusable workflow calls.
     ///
     /// These references have reusable-workflow syntax but no GitHub repository
@@ -272,7 +284,7 @@ pub enum CommentMatch {
 /// | Situation | Result |
 /// |-----------|--------|
 /// | No [`ActionReference::line_comment`] | [`CommentMatch::NoComment`] |
-/// | Comment text equals `git_ref` exactly | [`CommentMatch::Match`] |
+/// | Comment equals `git_ref`, or begins with that version | [`CommentMatch::Match`] |
 /// | `git_ref` is a full SHA-1 and the comment contains that SHA | [`CommentMatch::Match`] |
 /// | SHA pin with a semver-shaped comment | [`CommentMatch::Match`] (validated by audit) |
 /// | Otherwise | [`CommentMatch::Mismatch`] |
@@ -312,9 +324,9 @@ pub fn comment_matches_ref(reference: &ActionReference) -> CommentMatch {
         };
     };
 
-    // Exact match: comment text equals git_ref (covers Tag pins like `@v4 # v4`
-    // and Branch pins that echo their ref).
-    if comment == git_ref {
+    // A version can be followed by a human note.
+    let version = reference.comment_version();
+    if comment == git_ref || version == Some(git_ref) {
         return CommentMatch::Match;
     }
 
@@ -324,10 +336,8 @@ pub fn comment_matches_ref(reference: &ActionReference) -> CommentMatch {
         return CommentMatch::Match;
     }
 
-    // SHA pins with semver-shaped comments defer semantic validation to audit.
-    if matches!(reference.pin_kind, PinKind::FullSha | PinKind::ShortSha)
-        && comment_looks_like_version(comment)
-    {
+    // SHA pins with version comments defer semantic validation to audit.
+    if matches!(reference.pin_kind, PinKind::FullSha | PinKind::ShortSha) && version.is_some() {
         return CommentMatch::Match;
     }
 
@@ -335,14 +345,6 @@ pub fn comment_matches_ref(reference: &ActionReference) -> CommentMatch {
         comment: comment.to_string(),
         expected: git_ref.to_string(),
     }
-}
-
-fn comment_looks_like_version(comment: &str) -> bool {
-    let without_v = comment.strip_prefix('v').unwrap_or(comment);
-    if !without_v.is_empty() && without_v.chars().all(|c| c.is_ascii_digit()) {
-        return true;
-    }
-    without_v.contains('.') && semver::Version::parse(without_v).is_ok()
 }
 
 /// Errors returned by [`parse_workflow`].

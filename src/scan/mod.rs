@@ -9,18 +9,22 @@ mod releases;
 mod repository;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::{fmt, io};
+
+use indexmap::IndexMap;
 
 use crate::config::ActioneerConfig;
 use crate::discovery::{self, DiscoveryError};
 use crate::engine::{
-    ActionReference, AuditTier, ParseError, PinKind, comment_matches_ref, parse_workflow,
+    ActionReference, AuditTier, ParseError, PinKind, ReferenceKind, WorkflowDocument,
+    comment_matches_ref, parse_workflow,
 };
 use crate::github::{GitHubClient, GitHubError, RefKind, ResolvedRef};
 
-use pin::{TagShape, classify_tag};
+use pin::{VersionPin, version_baseline, written_version_tag};
 use repository::Repository;
 
 pub use types::{
@@ -30,6 +34,7 @@ pub use types::{
 };
 
 pub use apply::{all_planned_targets, apply};
+pub(crate) use display::workflow_label;
 pub use display::{plan_from_label, plan_to_label, truncate_label};
 
 /// Errors during workspace scanning.
@@ -100,13 +105,13 @@ impl From<GitHubError> for ScanError {
 /// Discover workflows, resolve references, audit, and plan updates.
 ///
 /// GitHub API calls per unique remote action:
-/// - one `list_releases` per owner/repo
+/// - one `list_releases` per owner/repo, plus `list_tags` for tag-only repositories
 /// - one `resolve_ref` per unique pin (cached)
-/// - at most one `resolve_ref` for the planned target tag
+/// - one `resolve_ref` per planned tag or proposed floating alias
 /// - for SHA pins with semver comments: one `resolve_ref` for that comment tag
 ///
 /// Paths in the returned report are relative to `root`. Passing no
-/// `workflow_paths` discovers the flat `root/.github/workflows` directory.
+/// `workflow_paths` discovers workflows, action manifests, and referenced local actions.
 ///
 /// # Errors
 ///
@@ -125,35 +130,156 @@ pub fn scan_workspace(
     config: &ActioneerConfig,
     client: &GitHubClient,
 ) -> Result<ScanReport, ScanError> {
-    let paths = discovery::resolve_workflow_paths(root, workflow_paths)?;
-    let mut workflows = Vec::new();
-    let mut stats = ScanStats::default();
-
-    let mut repositories = HashMap::new();
-    for path in paths {
-        let content = std::fs::read_to_string(root.join(&path))?;
-        let document = parse_workflow(&content).map_err(|error| ScanError::Parse {
-            path: path.clone(),
-            error,
-        })?;
-        let mut references = Vec::with_capacity(document.references.len());
-        for reference in document.references {
-            let located = LocatedReference {
-                workflow_path: path.clone(),
-                reference,
-            };
-            let row = scan_reference(located, config, client, &mut repositories)?;
-            stats.record(&row);
-            references.push(row);
-        }
+    let documents = load_documents(root, workflow_paths)?;
+    let mut workflows = Vec::with_capacity(documents.len());
+    for (path, document) in documents {
+        let references = document
+            .references
+            .into_iter()
+            .map(|reference| ReferenceReport::unresolved(&path, reference))
+            .collect();
         workflows.push(WorkflowReport {
             path,
             name: document.name,
             references,
         });
     }
-    stats.workflows = workflows.len();
+
+    resolve_repositories(&mut workflows, config, client)?;
+    let mut stats = ScanStats {
+        workflows: workflows.len(),
+        ..Default::default()
+    };
+    for row in workflows.iter().flat_map(|workflow| &workflow.references) {
+        stats.record(row);
+    }
     Ok(ScanReport { workflows, stats })
+}
+
+impl ReferenceReport {
+    fn unresolved(path: &Path, reference: ActionReference) -> Self {
+        Self {
+            resolved: ResolvedReference {
+                comment_match: comment_matches_ref(&reference),
+                located: LocatedReference {
+                    workflow_path: path.to_owned(),
+                    reference,
+                },
+                current: ResolvedRef {
+                    sha: String::new(),
+                    ref_kind: RefKind::Sha,
+                    published_at: None,
+                },
+            },
+            issues: Vec::new(),
+            planned: None,
+        }
+    }
+}
+
+/// Group mutable rows rather than results: each repository has one owner and
+/// network completion order cannot affect the order of the report.
+fn resolve_repositories(
+    workflows: &mut [WorkflowReport],
+    config: &ActioneerConfig,
+    client: &GitHubClient,
+) -> Result<(), ScanError> {
+    let mut groups = IndexMap::new();
+    for row in workflows
+        .iter_mut()
+        .flat_map(|workflow| &mut workflow.references)
+    {
+        let reference = &row.resolved.located.reference;
+        let skip = !is_primary(reference)
+            || (config.skip_branches && reference.pin_kind == PinKind::Branch);
+        if !skip
+            && let (Some(owner), Some(repo), Some(git_ref)) =
+                (&reference.owner, &reference.repo, &reference.git_ref)
+            && !git_ref.is_empty()
+        {
+            let key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+            // The first spelling is also the on-disk cache key on case-sensitive filesystems.
+            let (_, _, rows) = groups
+                .entry(key)
+                .or_insert_with(|| (owner.clone(), repo.clone(), Vec::new()));
+            rows.push(row);
+            continue;
+        }
+        row.issues = audit::evaluate(
+            &row.resolved,
+            &Default::default(),
+            config,
+            &CommentTagResolution::NotApplicable,
+        );
+        if !skip {
+            row.issues.push(AuditIssue::ResolutionFailed {
+                message: "missing repository or ref in uses: value".into(),
+            });
+        }
+    }
+
+    const MAX_WORKERS: usize = 4;
+    let workers = if config.offline {
+        1
+    } else {
+        groups.len().min(MAX_WORKERS)
+    };
+    let pending = Mutex::new(groups.into_values());
+    let client = client.for_scan();
+    let run = || -> Result<(), ScanError> {
+        loop {
+            let Some((owner, repo, rows)) = pending.lock().unwrap().next() else {
+                return Ok(());
+            };
+            let mut source = Repository::new(&client, &owner, &repo);
+            for row in rows {
+                scan_reference(row, config, &mut source)?;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers).map(|_| scope.spawn(run)).collect();
+        run()?;
+        for handle in handles {
+            handle.join().unwrap()?;
+        }
+        Ok(())
+    })
+}
+
+/// Follow local actions only for a repository-wide scan. Explicit targets are a write boundary.
+fn load_documents(
+    root: &Path,
+    targets: &[PathBuf],
+) -> Result<BTreeMap<PathBuf, WorkflowDocument>, ScanError> {
+    let mut pending = discovery::resolve_workflow_paths(root, targets)?;
+    let mut documents = BTreeMap::new();
+    let canonical_root = if targets.is_empty() && !pending.is_empty() {
+        Some(root.canonicalize()?)
+    } else {
+        None
+    };
+    while let Some(path) = pending.pop() {
+        if documents.contains_key(&path) {
+            continue;
+        }
+        let content = std::fs::read_to_string(root.join(&path))?;
+        let document = parse_workflow(&content).map_err(|error| ScanError::Parse {
+            path: path.clone(),
+            error,
+        })?;
+        if let Some(root) = &canonical_root {
+            for reference in &document.references {
+                if reference.kind == ReferenceKind::LocalAction
+                    && let Some(local) = discovery::local_action_manifest(root, &reference.raw)?
+                {
+                    pending.push(local);
+                }
+            }
+        }
+        documents.insert(path, document);
+    }
+    Ok(documents)
 }
 
 fn is_primary(reference: &ActionReference) -> bool {
@@ -183,53 +309,17 @@ impl ScanStats {
     }
 }
 
-fn scan_reference<'a>(
-    located: LocatedReference,
+fn scan_reference(
+    row: &mut ReferenceReport,
     config: &ActioneerConfig,
-    client: &'a GitHubClient,
-    repositories: &mut HashMap<(String, String), Repository<'a>>,
-) -> Result<ReferenceReport, ScanError> {
-    let mut resolved = ResolvedReference {
-        comment_match: comment_matches_ref(&located.reference),
-        located,
-        current: ResolvedRef {
-            sha: String::new(),
-            ref_kind: RefKind::Sha,
-            published_at: None,
-        },
-    };
+    source: &mut Repository<'_>,
+) -> Result<(), ScanError> {
+    let resolved = &mut row.resolved;
     let reference = &resolved.located.reference;
-    let skip =
-        !is_primary(reference) || (config.skip_branches && reference.pin_kind == PinKind::Branch);
-    let coordinates = match (&reference.owner, &reference.repo, &reference.git_ref) {
-        (Some(owner), Some(repo), Some(git_ref)) if !skip && !git_ref.is_empty() => {
-            Some((owner, repo, git_ref))
-        }
-        _ => None,
-    };
-    let Some((owner, repo, git_ref)) = coordinates else {
-        let mut issues = audit::evaluate(
-            &resolved,
-            &Default::default(),
-            config,
-            &CommentTagResolution::NotApplicable,
-        );
-        if !skip {
-            issues.push(AuditIssue::ResolutionFailed {
-                message: "missing repository or ref in uses: value".into(),
-            });
-        }
-        return Ok(ReferenceReport {
-            resolved,
-            issues,
-            planned: None,
-        });
-    };
-
-    let key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
-    let source = repositories
-        .entry(key)
-        .or_insert_with(|| Repository::new(client, owner, repo));
+    let git_ref = reference
+        .git_ref
+        .as_deref()
+        .expect("grouped rows have a ref");
     let mut failure = None;
     match source.resolve(git_ref) {
         Ok(current) => resolved.current = current,
@@ -259,11 +349,11 @@ fn scan_reference<'a>(
     {
         resolved.current.published_at = Some(date.clone());
     }
-    let mut issues = audit::evaluate(&resolved, releases, config, &comment);
+    let mut issues = audit::evaluate(resolved, releases, config, &comment);
     if let Some(message) = failure {
         issues.push(AuditIssue::ResolutionFailed { message });
     }
-    let planned = match plan::propose(&resolved, releases, config, source, &issues) {
+    row.planned = match plan::propose(resolved, releases, config, source, &issues) {
         Ok(Some(_)) if reference.line.is_none() => {
             issues.push(AuditIssue::ResolutionFailed {
                 message: "cannot identify a unique source line for this update".into(),
@@ -278,11 +368,8 @@ fn scan_reference<'a>(
             None
         }
     };
-    Ok(ReferenceReport {
-        resolved,
-        issues,
-        planned,
-    })
+    row.issues = issues;
+    Ok(())
 }
 
 fn needs_releases(reference: &ActionReference, comment: &CommentTagResolution) -> bool {
@@ -290,10 +377,7 @@ fn needs_releases(reference: &ActionReference, comment: &CommentTagResolution) -
         PinKind::Tag => true,
         PinKind::FullSha | PinKind::ShortSha => {
             matches!(comment, CommentTagResolution::Resolved { .. })
-                || reference
-                    .line_comment
-                    .as_deref()
-                    .is_some_and(|tag| matches!(classify_tag(tag), TagShape::MajorOnly(_)))
+                || matches!(version_baseline(reference), VersionPin::Floating(_))
         }
         _ => false,
     }
@@ -304,12 +388,12 @@ fn resolve_comment_tag(
     repository: &mut Repository<'_>,
 ) -> Result<CommentTagResolution, ScanError> {
     if matches!(reference.pin_kind, PinKind::FullSha | PinKind::ShortSha)
-        && let Some(tag) = reference.line_comment.as_ref()
-        && matches!(classify_tag(tag), TagShape::FullSemver(_))
+        && let Some(tag) = written_version_tag(reference)
+        && matches!(version_baseline(reference), VersionPin::Exact(_))
     {
         return Ok(match repository.resolve(tag) {
             Ok(resolved) => CommentTagResolution::Resolved {
-                tag: tag.clone(),
+                tag: tag.to_owned(),
                 sha: resolved.sha,
             },
             Err(error) => CommentTagResolution::Failed {

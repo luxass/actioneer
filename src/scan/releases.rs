@@ -1,6 +1,6 @@
 //! Parse and rank each repository's releases once for the whole scan.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use semver::Version;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -8,18 +8,18 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::config::{RelativeDuration, UpdateLevel};
 use crate::github::Release;
 
-use super::pin::{TagShape, classify_tag};
+use super::pin::{VersionLine, VersionPin, classify_tag};
 
 #[derive(Default)]
 pub(super) struct ReleaseCatalog {
     published_at: HashMap<String, String>,
+    ineligible: HashSet<String>,
     stable: Vec<StableRelease>,
 }
 
 struct StableRelease {
     tag: String,
     version: Version,
-    old_enough: bool,
 }
 
 impl ReleaseCatalog {
@@ -27,27 +27,43 @@ impl ReleaseCatalog {
         let now = OffsetDateTime::now_utc();
         let mut catalog = Self::default();
         for release in releases {
-            if !release.prerelease
-                && let TagShape::FullSemver(version) = classify_tag(&release.tag_name)
-            {
-                let old_enough = min_age.is_none_or(|age| {
-                    OffsetDateTime::parse(&release.published_at, &Rfc3339)
-                        .is_ok_and(|published| now - published >= age.duration())
-                });
-                catalog.stable.push(StableRelease {
-                    tag: release.tag_name.clone(),
-                    version,
-                    old_enough,
-                });
+            let old_enough = min_age.is_none_or(|age| {
+                OffsetDateTime::parse(&release.published_at, &Rfc3339)
+                    .is_ok_and(|published| now - published >= age.duration())
+            });
+            if release.prerelease || !old_enough {
+                catalog.ineligible.insert(release.tag_name.clone());
+            }
+            if !release.prerelease {
+                catalog.add(&release.tag_name);
             }
             catalog
                 .published_at
                 .insert(release.tag_name, release.published_at);
         }
-        catalog
-            .stable
-            .sort_by(|a, b| b.version.cmp_precedence(&a.version));
-        catalog
+        catalog.ranked()
+    }
+
+    pub(super) fn from_tags<'a>(tags: impl Iterator<Item = &'a String>) -> Self {
+        let mut catalog = Self::default();
+        for tag in tags {
+            catalog.add(tag);
+        }
+        catalog.ranked()
+    }
+
+    fn add(&mut self, tag: &str) {
+        if let VersionPin::Exact(version) = classify_tag(tag) {
+            self.stable.push(StableRelease {
+                tag: tag.to_owned(),
+                version,
+            });
+        }
+    }
+
+    fn ranked(mut self) -> Self {
+        self.stable.sort_by(|a, b| b.version.cmp(&a.version));
+        self
     }
 
     pub(super) fn published_at(&self, tag: &str) -> Option<&String> {
@@ -60,10 +76,30 @@ impl ReleaseCatalog {
             .map(|r| r.tag.as_str())
     }
 
-    pub(super) fn latest_on_major(&self, major: u64) -> Option<&str> {
+    pub(super) fn latest_on_line(&self, line: VersionLine) -> Option<&str> {
         self.eligible()
-            .find(|r| r.version.major == major)
+            .find(|r| line.contains(&r.version))
             .map(|r| r.tag.as_str())
+    }
+
+    /// A tag kept at its original precision changes only when its line changes.
+    pub(super) fn next_line(
+        &self,
+        line: VersionLine,
+        level: UpdateLevel,
+    ) -> Option<(&str, String)> {
+        let target = self.eligible().find(|r| {
+            let version = &r.version;
+            if version.major != line.major {
+                return level == UpdateLevel::Major && version.major > line.major;
+            }
+            level != UpdateLevel::Patch && line.minor.is_some_and(|m| version.minor > m)
+        })?;
+        let mut alias = format!("v{}", target.version.major);
+        if line.minor.is_some() {
+            alias.push_str(&format!(".{}", target.version.minor));
+        }
+        Some((&target.tag, alias))
     }
 
     pub(super) fn newer(&self, current: &Version, level: UpdateLevel) -> Option<&str> {
@@ -79,16 +115,24 @@ impl ReleaseCatalog {
             .map(|r| r.tag.as_str())
     }
 
+    /// A floating alias can have its own publication date or prerelease flag.
+    pub(super) fn is_eligible(&self, tag: &str) -> bool {
+        !self.ineligible.contains(tag)
+    }
+
     fn eligible(&self) -> impl Iterator<Item = &StableRelease> {
-        self.stable.iter().filter(|r| r.old_enough)
+        self.stable.iter().filter(|r| self.is_eligible(&r.tag))
     }
 
     /// A major pin can point at a release that is too young to be an update target.
     /// Keep such versions for baseline inference so we never move the pin backwards.
-    pub(super) fn versions_on_major(&self, major: u64) -> impl Iterator<Item = (&Version, &str)> {
+    pub(super) fn versions_on_line(
+        &self,
+        line: VersionLine,
+    ) -> impl Iterator<Item = (&Version, &str)> {
         self.stable
             .iter()
-            .filter(move |r| r.version.major == major)
+            .filter(move |r| line.contains(&r.version))
             .map(|r| (&r.version, r.tag.as_str()))
     }
 }
@@ -153,9 +197,19 @@ mod tests {
             vec![release("v4.1.0"), young("v4.2.0"), young("v5.1.0")],
             Some("7d".parse().unwrap()),
         );
-        assert_eq!(catalog.latest_on_major(4), Some("v4.1.0"));
-        assert_eq!(catalog.latest_on_major(5), None);
+        let line = VersionLine {
+            major: 4,
+            minor: None,
+        };
+        assert_eq!(catalog.latest_on_line(line), Some("v4.1.0"));
+        assert_eq!(
+            catalog.latest_on_line(VersionLine {
+                major: 5,
+                minor: None
+            }),
+            None
+        );
         assert_eq!(catalog.exact("v4.2.0"), None);
-        assert_eq!(catalog.versions_on_major(4).next().unwrap().1, "v4.2.0");
+        assert_eq!(catalog.versions_on_line(line).next().unwrap().1, "v4.2.0");
     }
 }

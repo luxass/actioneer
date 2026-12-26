@@ -11,14 +11,16 @@
 //!       commits/<short_sha>.json
 //!     releases/
 //!       index.json
+//!     tags/
+//!       index.json
 //! ```
 //!
 //! Branch names that contain `/` (e.g. `feature/foo`) are encoded as
 //! `feature%2Ffoo` in the filename so that the file stays within the
 //! `heads/` directory. Literal `%` characters become `%25` to avoid collisions.
 //!
-//! Ref files store a [`CacheEntry`]; the release index stores a
-//! [`ReleasesIndex`](super::ReleasesIndex). Writes are performed atomically: JSON
+//! Ref files store a [`CacheEntry`]. Repository indexes store the release list
+//! or the tag-to-commit map. Writes are performed atomically: JSON
 //! is written to an exclusive sibling file, then renamed to the destination.
 
 use std::{
@@ -82,14 +84,14 @@ pub(super) fn ref_path(
         .join(format!("{encoded}.json"))
 }
 
-/// Compute the cache path for a repository releases index.
-pub(super) fn releases_index_path(cache: &CacheDir, owner: &str, repo: &str) -> PathBuf {
+/// Compute the cache path for a repository's release or tag index.
+pub(super) fn index_path(cache: &CacheDir, owner: &str, repo: &str, resource: &str) -> PathBuf {
     cache
         .path()
         .join("github")
         .join(owner)
         .join(repo)
-        .join("releases")
+        .join(resource)
         .join("index.json")
 }
 
@@ -101,7 +103,7 @@ pub(super) fn is_usable(fetched_at: u64, now: u64, offline: bool) -> bool {
             .is_some_and(|age| age < CACHE_TTL_SECS)
 }
 
-/// Read a ref or releases index. A missing file is a cache miss.
+/// Read a ref or repository index. A missing file is a cache miss.
 pub(super) fn read_entry<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, GitHubError> {
     let data = match fs::read(path) {
         Ok(d) => d,
@@ -111,7 +113,7 @@ pub(super) fn read_entry<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, 
     Ok(Some(serde_json::from_slice(&data)?))
 }
 
-/// Write a ref or releases index to `path` atomically.
+/// Write a ref or repository index to `path` atomically.
 /// Parent directories are created as needed.
 pub(super) fn write_entry(path: &Path, entry: &impl Serialize) -> Result<(), GitHubError> {
     if let Some(parent) = path.parent() {

@@ -7,9 +7,9 @@
 ## Overview
 
 The GitHub client resolves `owner/repo@ref` strings (produced by the engine
-layer) to commit SHAs and lists repository releases. The scan layer matches a
-resolved tag to that releases index to enforce `min-release-age` and plan
-updates without a per-reference release request.
+layer) to commit SHAs. It also lists repository releases and tags. The scan
+layer uses the release index to enforce `min-release-age` and plan updates
+without a separate release request for each reference.
 
 ```
 ActioneerConfig { offline, no_cache, ... }
@@ -26,7 +26,8 @@ CacheDir (optional)
          ├─ Read cache (unless no_cache)
          │    fresh or offline? ────────► validate and return cached ref
          │
-         ├─ offline + cache miss? ──────► GitHubError::Offline
+         ├─ Offline tag miss? ──────────► try tags/index.json
+         ├─ Offline cache miss? ────────► GitHubError::Offline
          │
          ├─ Fetch from GitHub API
          │    GET /repos/{owner}/{repo}/commits/{short_sha}
@@ -43,6 +44,12 @@ CacheDir (optional)
          ├─ Read releases/index.json under the same cache policy
          ├─ Online miss or expiry? GET /repos/{owner}/{repo}/releases
          └── scan layer enriches matching ResolvedRef values
+
+  list_tags(owner, repo)
+         ├─ Validate owner and repo
+         ├─ Read tags/index.json under the same cache policy
+         ├─ Online miss or expiry? GET /repos/{owner}/{repo}/tags
+         └── Return tag names and validated commit SHAs
 ```
 
 ## Module layout
@@ -50,7 +57,7 @@ CacheDir (optional)
 | Path | Role |
 |------|------|
 | `src/github/mod.rs` | Public types: `GitHubClient`, `ResolvedRef`, `RefKind`, `GitHubError`; private: response types, HTTP helpers, resolution logic |
-| `src/github/cache.rs` | `CacheEntry`, paths, freshness rules, and disk I/O for refs and release lists |
+| `src/github/cache.rs` | `CacheEntry`, paths, freshness rules, and disk I/O for refs, releases, and tags |
 | `testdata/github/` | JSON fixtures matching real GitHub API response shapes |
 | `tests/github.rs` | Integration tests with a local HTTP server and a temporary cache. Live tests use `#[ignore]`. |
 
@@ -66,6 +73,8 @@ GitHubClient::resolve_ref(&self, owner: &str, repo: &str, git_ref: &str)
     -> Result<ResolvedRef, GitHubError>
 GitHubClient::list_releases(&self, owner: &str, repo: &str)
     -> Result<Vec<Release>, GitHubError>
+GitHubClient::list_tags(&self, owner: &str, repo: &str)
+    -> Result<HashMap<String, String>, GitHubError>
 
 // Types
 pub struct ResolvedRef { pub sha: String, pub ref_kind: RefKind, pub published_at: Option<String> }
@@ -74,10 +83,10 @@ pub enum GitHubError { Offline, Http, RateLimited, NotFound, CacheRead, CacheWri
 pub struct CacheEntry { pub sha, pub ref_kind, pub published_at, pub fetched_at }
 ```
 
-`resolve_ref` and `list_releases` require nonempty owner and repository names.
-Each name can contain only ASCII letters, digits, `-`, `_`, and `.`. Neither
-name can be `.` or `..`. The client rejects unsafe names before it builds a
-cache path or an API URL.
+`resolve_ref`, `list_releases`, and `list_tags` require nonempty owner and
+repository names. Each name can contain only ASCII letters, digits, `-`, `_`,
+and `.`. Neither name can be `.` or `..`. The client rejects unsafe names
+before it builds a cache path or an API URL.
 
 ## Cache layout
 
@@ -89,6 +98,8 @@ cache path or an API URL.
       heads/<encoded_branch>.json
       commits/<short_sha>.json
     releases/
+      index.json
+    tags/
       index.json
 ```
 
@@ -116,14 +127,18 @@ cannot be `.` or `..`.
 | `published_at` | `string \| null` | ISO 8601 from GitHub Releases API |
 | `fetched_at` | `u64` | Unix timestamp in seconds when the client fetched the data |
 
-The release index stores `releases` and `fetched_at`. For both cache formats,
-the client creates a temporary file in the same directory with exclusive access.
+The release index stores `releases` and `fetched_at`. The tag index stores
+`tags`, a map from tag names to full commit SHAs, and `fetched_at`.
+The client writes one file per index, not one file per listed tag.
+
+For each cache write, the client creates a temporary file in the same
+directory with exclusive access.
 After it writes the JSON, it renames the file to the destination.
 If the write or rename fails, it removes its own temporary file.
 
 ## Cache policy
 
-The same policy applies to tags, branches, short SHAs, and release lists.
+The same policy applies to individual refs and both repository indexes.
 Full SHAs never need the cache or the network.
 
 | Mode | Behavior |
@@ -139,7 +154,16 @@ refreshes entries with timestamps in the future. If a refresh fails, the
 client returns the error and leaves the old file available for offline use.
 
 Before using a cached ref, the client validates its kind and commit SHA.
-The same validation applies offline. A malformed entry is an error, not a hit.
+It also validates every SHA in a cached tag index, even offline.
+A malformed entry is an error, not a hit.
+
+In offline mode, `resolve_ref` first looks for a tag in `refs/tags/`.
+If the individual entry is missing, it looks up the exact name in `tags/index.json`.
+A match returns `RefKind::Tag` with `published_at: None` and writes no files.
+If the index or the name is missing, the client returns `GitHubError::Offline`.
+A direct online `resolve_ref` call does not read the tag index. When the scanner already has a tag index,
+it can use that map after it looks for an individual cached ref. This rule keeps the result independent of workflow order.
+Branches and short SHAs never use the tag index.
 
 ## GitHub API endpoints
 
@@ -209,6 +233,20 @@ caches the result at `releases/index.json`. The scan layer enriches a resolved
 tag when its name matches an entry. `resolve_ref` does not make a separate
 `releases/tags/{tag}` request.
 
+### List repository tags
+
+```
+GET /repos/{owner}/{repo}/tags?per_page=100&page={page}
+```
+
+`list_tags` maps each `name` to its `commit.sha` without a separate request
+for each tag. The response does not supply release dates. The client keeps
+all tag names, regardless of the `resolve_ref` classification rules.
+
+As for releases, the client starts at page 1 and stops after ten pages or a
+page with fewer than 100 entries. It saves the map to `tags/index.json` only
+after all requested pages succeed and all SHAs pass validation.
+
 ## Request headers
 
 | Header | Value |
@@ -254,7 +292,9 @@ CLI is on your `PATH`.
 ## HTTP client
 
 The client uses a blocking [`ureq`](https://crates.io/crates/ureq) 3.x agent
-with rustls. Clones share a connection pool. Each HTTP request has a 30-second
+with rustls. Clones share a connection pool. A scan runs up to four repository lookups at once.
+A 403 or 429 stops new requests across that scan. In-flight requests can finish.
+A later scan starts with a fresh rate-limit state. Each HTTP request has a 30-second
 timeout from DNS lookup through the response body.
 
 `with_base_url` accepts a base URL with or without a trailing slash. It disables
@@ -311,9 +351,9 @@ Keep expired entries available offline. See [Cache policy](#cache-policy).
 ### OQ-3: Pagination limits
 
 Tag and branch ref lookups are single-item requests and do not need pagination.
-Release listing follows up to ten pages of 100 entries and stops early when a
-short page is returned. Increasing that safety cap or adding link-header based
-pagination can be considered if repositories exceed the current limit.
+Release and tag lists use the same limit of ten pages of 100 entries each.
+The client stops early when a page contains fewer than 100 entries.
+It counts entries before it filters unpublished releases or combines tag names.
 
 ### OQ-4: `skip_branches` config integration
 

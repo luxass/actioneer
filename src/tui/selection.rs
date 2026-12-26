@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::ActioneerConfig;
-use crate::scan::{ApplyTarget, ScanReport, plan_from_label, plan_to_label};
+use crate::scan::{ApplyTarget, ScanReport, plan_from_label, plan_to_label, workflow_label};
 
 /// One planned update within a workflow group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,10 +23,7 @@ pub(super) struct WorkflowGroup {
 
 impl WorkflowGroup {
     pub(super) fn workflow_name(&self) -> &str {
-        self.workflow_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("?")
+        workflow_label(&self.workflow_path)
     }
 }
 

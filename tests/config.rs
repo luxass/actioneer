@@ -151,6 +151,8 @@ fn parse_duration_error_no_number() {
 fn parse_pin_mode_valid() {
     assert_eq!("sha".parse::<PinMode>().unwrap(), PinMode::Sha);
     assert_eq!("tag".parse::<PinMode>().unwrap(), PinMode::Tag);
+    assert_eq!("auto".parse::<PinMode>().unwrap(), PinMode::Auto);
+    assert_eq!(PinMode::default(), PinMode::Sha);
 }
 
 #[test]

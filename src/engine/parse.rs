@@ -14,27 +14,26 @@ use super::{
     uses_line::split,
 };
 
-/// Parse a GitHub Actions workflow from its raw YAML content.
+/// Parse a GitHub Actions workflow or action manifest from its raw YAML content.
 ///
-/// Returns a [`WorkflowDocument`] with all `uses:` references in document order.
-/// Both job-level (`jobs.<id>.uses`) and step-level (`jobs.<id>.steps[*].uses`)
-/// references are included.
+/// Returns a [`WorkflowDocument`] with job and step `uses:` references in document
+/// order. Composite action steps use `runs` as their job ID.
 ///
 /// # Errors
 ///
-/// Returns [`ParseError::Yaml`] if the content is not valid YAML or does not
-/// match the expected workflow shape. Note that unknown YAML keys are silently
-/// ignored, so only structural mismatches (wrong types, etc.) cause errors.
+/// Returns [`ParseError::Yaml`] for invalid YAML or a field of the wrong type.
+/// The parser ignores unknown keys.
 pub fn parse_workflow(content: &str) -> Result<WorkflowDocument, ParseError> {
     let raw: RawWorkflow = serde_yaml::from_str(content)?;
+    let composite = raw.runs.and_then(RawRuns::into_composite_job);
     let mut references = Vec::new();
 
     // serde_yaml borrows plain and unescaped quoted scalars from the input.
     // Match their positions, not their text: an identical string can occur in
     // another step, a run script or a comment. Never guess for owned values.
     let mut positions = HashMap::new();
-    for (job_id, job) in &raw.jobs {
-        let mut push = |uses: &RawUses<'_>, step_index, step_name| {
+    for (job_id, job) in raw.jobs.into_iter().chain(composite) {
+        let mut push = |uses: RawUses<'_>, step_index, step_name| {
             if let Cow::Borrowed(value) = &uses.0 {
                 positions
                     .entry(value.as_ptr().addr())
@@ -43,7 +42,7 @@ pub fn parse_workflow(content: &str) -> Result<WorkflowDocument, ParseError> {
             }
             let parsed = parse_uses(&uses.0);
             references.push(ActionReference {
-                raw: uses.0.to_string(),
+                raw: uses.0.into_owned(),
                 kind: parsed.kind,
                 pin_kind: parsed.pin_kind,
                 owner: parsed.owner,
@@ -58,12 +57,12 @@ pub fn parse_workflow(content: &str) -> Result<WorkflowDocument, ParseError> {
                 line_comment: None,
             });
         };
-        if let Some(uses) = &job.uses {
+        if let Some(uses) = job.uses {
             push(uses, None, None);
         }
-        for (index, step) in job.steps.iter().enumerate() {
-            if let Some(uses) = &step.uses {
-                push(uses, Some(index), step.name.clone());
+        for (index, step) in job.steps.into_iter().enumerate() {
+            if let Some(uses) = step.uses {
+                push(uses, Some(index), step.name);
             }
         }
     }
@@ -92,6 +91,29 @@ struct RawWorkflow<'a> {
     name: Option<String>,
     #[serde(default, borrow)]
     jobs: IndexMap<String, RawJob<'a>>,
+    #[serde(borrow)]
+    runs: Option<RawRuns<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawRuns<'a> {
+    using: Option<String>,
+    #[serde(default, borrow)]
+    steps: Vec<RawStep<'a>>,
+}
+
+impl<'a> RawRuns<'a> {
+    fn into_composite_job(self) -> Option<(String, RawJob<'a>)> {
+        if self.using.as_deref() != Some("composite") {
+            return None;
+        }
+        let job = RawJob {
+            name: None,
+            uses: None,
+            steps: self.steps,
+        };
+        Some(("runs".to_owned(), job))
+    }
 }
 
 #[derive(Deserialize)]

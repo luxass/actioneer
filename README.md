@@ -1,8 +1,7 @@
 # actioneer
 
-`actioneer` audits and updates GitHub Actions pins in workflow files.
-It updates actions in steps and remote reusable workflows in jobs.
-It leaves local calls such as `./.github/workflows/build.yml` alone.
+`actioneer` audits and updates GitHub Actions pins in workflows and composite actions.
+It updates step actions and remote reusable workflows without rewriting local calls.
 Use the terminal interface to select updates. For scripts and pipelines, use `--mode plain` or `--mode json`.
 
 ## Build
@@ -25,7 +24,7 @@ cargo run -- version
 
 | Invocation | Behavior |
 |------------|----------|
-| `actioneer` or `actioneer update` | Scan `.github/workflows/` and open the update TUI |
+| `actioneer` or `actioneer update` | Scan the repository and open the update picker |
 | `actioneer audit` | Print audit issues; exit 1 when issues are found |
 | `actioneer update --mode plain` | Print the proposed update table |
 | `actioneer update --mode json` | Print proposed updates as JSON |
@@ -33,13 +32,19 @@ cargo run -- version
 | `actioneer update --dry-run` | Preview apply results without writing files |
 | `actioneer version` | Print the installed version |
 
-Pass one or more files or directories as `PATH` arguments after the subcommand.
-For a directory, Actioneer scans only `.yml` and `.yaml` files directly inside it.
+By default, Actioneer scans workflow files in `.github/workflows/` and action manifests
+(`action.yml` or `action.yaml`) at the repository root and under `.github/actions/`.
+It also follows local action calls, such as `uses: ./tools/build`, within the repository.
+
+To limit the scan and any edits, pass files or directories after the subcommand.
+An explicit directory includes only its immediate `.yml` and `.yaml` files. Explicit paths never pull in more files through local calls.
 
 ```sh
 actioneer testdata/workflows/advanced.yml
 actioneer audit .github/workflows/ci.yml
 actioneer update .github/workflows --mode plain
+actioneer update --pin auto --dry-run
+actioneer update .github/actions/build/action.yml --apply
 ```
 
 In the terminal, press `↓` or `j` to move from a workflow heading to an update.
@@ -49,7 +54,7 @@ See [Keyboard controls](docs/tui.md#interactive-selection) for navigation and re
 
 Global options can appear before or after a subcommand:
 
-- `--pin sha|tag` chooses full-SHA pins with tag comments or tag pins.
+- `--pin sha|tag|auto` chooses commit pins, tag pins, or the style of each existing reference.
 - `--update major|minor|patch` controls the allowed semver bump.
 - `--skip-branches` prevents branch-pinned references from being processed.
 - `--min-release-age 7d` rejects releases newer than the given duration.
@@ -59,6 +64,21 @@ Global options can appear before or after a subcommand:
 - `--apply` writes planned updates; `--dry-run` previews those writes.
 
 `--offline` and `--no-cache` are mutually exclusive. To override a Boolean option, use `=false`, for example `--skip-branches=false`.
+
+## Choosing a pin style
+
+Use `--pin auto` for repositories that mix tags and commit pins. For example, if `v4.2.0` is available:
+
+- `@v4.1.0` becomes `@v4.2.0`.
+- `@<old-sha> # v4.1.0 keep this note` becomes `@<new-sha> # v4.2.0 keep this note`.
+- `@v4` stays at `@v4` unless you allow a major update with `--update major`.
+
+For a floating tag such as `@v4` or `@v4.1`, Actioneer keeps the same number of version components when possible.
+For example, it uses `@v5` if that tag meets the release policy and points to the selected commit.
+If the tag is missing, too new, or points elsewhere, Actioneer uses the full version, such as `@v5.1.0`.
+
+The default, `--pin sha`, writes a full commit ID and a version comment. It can pin a current tag without a version bump.
+Use `--pin tag` to write the selected version as a tag. Both modes keep floating pins on their written version line.
 
 ## Cache and incomplete scans
 
@@ -85,11 +105,11 @@ min-release-age = "7d"
 mode = "plain"
 ```
 
-By default, Actioneer selects stable `v`-prefixed releases within the current major version.
-A floating tag such as `v4` stays on that major version even with `--update major`.
-Actioneer does not guess the version if it cannot match that tag to a release.
+Actioneer selects stable `v`-prefixed releases within the current major version by default.
+If a project publishes no GitHub releases, Actioneer checks Git tags instead.
+A positive `--min-release-age` requires release dates, so it excludes undated tags.
 
-SHA pinning writes the full commit ID and a tag comment. It can pin an existing release without changing the version. For example:
+A full SHA pin looks like this:
 
 ```yaml
 uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0

@@ -9,6 +9,7 @@ use crate::config::RelativeDuration;
 use crate::github::{GitHubClient, GitHubError, ResolvedRef};
 
 use super::ScanError;
+use super::pin::VersionLine;
 use super::releases::ReleaseCatalog;
 
 /// Cache failures as well as successes for this scan, never across scans.
@@ -16,6 +17,7 @@ use super::releases::ReleaseCatalog;
 #[derive(Clone, Debug)]
 pub(super) enum LookupFailure {
     RateLimited,
+    Unavailable(String),
     Failed(String),
 }
 
@@ -23,8 +25,12 @@ impl LookupFailure {
     fn from_github(operation: &str, error: GitHubError) -> Self {
         let reason = match error {
             GitHubError::RateLimited => return Self::RateLimited,
-            GitHubError::Offline => "offline cache miss",
-            GitHubError::NotFound { .. } => "not found on GitHub",
+            GitHubError::Offline => {
+                return Self::Unavailable(format!("{operation}: offline cache miss"));
+            }
+            GitHubError::NotFound { .. } => {
+                return Self::Unavailable(format!("{operation}: not found on GitHub"));
+            }
             GitHubError::Http { .. } => "GitHub API request failed",
             GitHubError::CacheRead(_) => "cache read failed",
             GitHubError::CacheWrite(_) => "cache write failed",
@@ -39,7 +45,7 @@ impl LookupFailure {
     pub(super) fn message(self) -> Result<String, ScanError> {
         match self {
             Self::RateLimited => Err(GitHubError::RateLimited.into()),
-            Self::Failed(message) => Ok(message),
+            Self::Unavailable(message) | Self::Failed(message) => Ok(message),
         }
     }
 }
@@ -49,9 +55,10 @@ pub(super) struct Repository<'a> {
     owner: String,
     repo: String,
     releases: Option<Result<Rc<ReleaseCatalog>, LookupFailure>>,
+    tags: Option<HashMap<String, String>>,
     refs: HashMap<String, Result<ResolvedRef, LookupFailure>>,
-    // A commit can be tagged on more than one major line.
-    pub(super) versions: HashMap<(u64, String), Option<Version>>,
+    // A commit can be tagged on more than one version line.
+    pub(super) versions: HashMap<(VersionLine, String), Option<Version>>,
 }
 
 impl<'a> Repository<'a> {
@@ -61,6 +68,7 @@ impl<'a> Repository<'a> {
             owner: owner.to_owned(),
             repo: repo.to_owned(),
             releases: None,
+            tags: None,
             refs: HashMap::new(),
             versions: HashMap::new(),
         }
@@ -71,7 +79,7 @@ impl<'a> Repository<'a> {
             .entry(git_ref.to_owned())
             .or_insert_with(|| {
                 self.client
-                    .resolve_ref(&self.owner, &self.repo, git_ref)
+                    .resolve_ref_with_tags(&self.owner, &self.repo, git_ref, self.tags.as_ref())
                     .map_err(|error| LookupFailure::from_github(&format!("ref {git_ref:?}"), error))
             })
             .clone()
@@ -84,10 +92,23 @@ impl<'a> Repository<'a> {
     ) -> Result<Rc<ReleaseCatalog>, LookupFailure> {
         self.releases
             .get_or_insert_with(|| {
-                self.client
+                let items = self
+                    .client
                     .list_releases(&self.owner, &self.repo)
-                    .map(|items| Rc::new(ReleaseCatalog::new(items, min_age)))
-                    .map_err(|error| LookupFailure::from_github("release list", error))
+                    .map_err(|error| LookupFailure::from_github("release list", error))?;
+                if !items.is_empty() || min_age.is_some_and(|age| age.amount > 0) {
+                    return Ok(Rc::new(ReleaseCatalog::new(items, min_age)));
+                }
+
+                // Some maintainers publish Git tags but no GitHub releases. The
+                // tags endpoint already includes each commit, but no release dates.
+                let tags = self
+                    .client
+                    .list_tags(&self.owner, &self.repo)
+                    .map_err(|error| LookupFailure::from_github("tag list", error))?;
+                let catalog = ReleaseCatalog::from_tags(tags.keys());
+                self.tags = Some(tags);
+                Ok(Rc::new(catalog))
             })
             .clone()
     }

@@ -15,6 +15,11 @@ pub struct MockGitHub {
 
 impl MockGitHub {
     pub fn serve(routes: &[(&str, u16, &str)]) -> Self {
+        Self::serve_after_connections(routes, 1)
+    }
+
+    /// Withhold replies until the first batch is in flight. No timing assumptions.
+    pub fn serve_after_connections(routes: &[(&str, u16, &str)], mut batch_size: usize) -> Self {
         let routes: HashMap<_, _> = routes
             .iter()
             .map(|&(path, status, body)| (path.to_owned(), (status, body.to_owned())))
@@ -24,8 +29,9 @@ impl MockGitHub {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&requests);
         let worker = thread::spawn(move || {
+            let mut replies = Vec::new();
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
+                let stream = stream.unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -61,7 +67,13 @@ impl MockGitHub {
                 let (status, body) = routes
                     .get(path)
                     .map_or((404, "{}"), |(s, b)| (*s, b.as_str()));
-                write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                replies.push((stream, status, body));
+                if replies.len() == batch_size {
+                    for (mut stream, status, body) in replies.drain(..) {
+                        write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    }
+                    batch_size = 1;
+                }
             }
         });
         Self {

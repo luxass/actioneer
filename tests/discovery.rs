@@ -1,10 +1,20 @@
-//! Integration tests for workflow discovery and explicit targets.
+//! Integration tests for workflow and action discovery and explicit targets.
 
 use std::fs;
 use std::path::PathBuf;
 
 use actioneer::discovery::{DiscoveryError, discover_workflows, resolve_workflow_paths};
 use tempfile::TempDir;
+
+fn repo_with_files(paths: &[&str]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    for path in paths {
+        let file = dir.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    }
+    dir
+}
 
 #[test]
 fn discovers_yml_and_yaml_under_github_workflows() {
@@ -22,21 +32,92 @@ fn discovers_yml_and_yaml_under_github_workflows() {
 }
 
 #[test]
-fn returns_empty_when_workflows_dir_missing() {
+fn returns_empty_when_no_workflows_or_actions_exist() {
     let dir = TempDir::new().unwrap();
     let found = discover_workflows(dir.path()).unwrap();
     assert!(found.is_empty());
 }
 
 #[test]
-fn ignores_subdirectories_in_default_workflows_dir() {
-    let dir = TempDir::new().unwrap();
-    let workflows = dir.path().join(".github/workflows");
-    fs::create_dir_all(workflows.join("nested")).unwrap();
-    fs::write(workflows.join("ci.yml"), "name: CI\n").unwrap();
+fn discovers_only_action_manifests_without_a_workflows_directory() {
+    let dir = repo_with_files(&[
+        "action.yaml",
+        "other.yml",
+        ".github/actions/action.yml",
+        ".github/actions/team/build/action.yaml",
+        ".github/actions/team/build/config.yml",
+        ".github/actions/team/actions.yaml",
+        "tools/action.yml",
+    ]);
 
-    let found = discover_workflows(dir.path()).unwrap();
-    assert_eq!(found.len(), 1);
+    assert_eq!(
+        discover_workflows(dir.path()).unwrap(),
+        [
+            ".github/actions/action.yml",
+            ".github/actions/team/build/action.yaml",
+            "action.yaml",
+        ]
+        .map(PathBuf::from)
+    );
+}
+
+#[test]
+fn default_discovery_sorts_manifests_with_flat_workflows() {
+    let dir = repo_with_files(&[
+        "action.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/nested/ignored.yml",
+        ".github/actions/setup/action.yml",
+    ]);
+
+    assert_eq!(
+        resolve_workflow_paths(dir.path(), &[]).unwrap(),
+        [
+            ".github/actions/setup/action.yml",
+            ".github/workflows/ci.yml",
+            "action.yml",
+        ]
+        .map(PathBuf::from)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn default_discovery_skips_symlinked_directories() {
+    use std::os::unix::fs::symlink;
+
+    let dir = repo_with_files(&["tools/action.yml", ".github/actions/setup/action.yml"]);
+    let github = dir.path().join(".github");
+    symlink(dir.path().join("tools"), github.join("actions/link")).unwrap();
+    symlink(dir.path().join("tools"), github.join("workflows")).unwrap();
+    assert_eq!(
+        discover_workflows(dir.path()).unwrap(),
+        [PathBuf::from(".github/actions/setup/action.yml")]
+    );
+
+    fs::remove_dir_all(github.join("actions")).unwrap();
+    symlink(dir.path().join("tools"), github.join("actions")).unwrap();
+    assert!(discover_workflows(dir.path()).unwrap().is_empty());
+}
+
+#[test]
+fn explicit_action_targets_stay_flat_scoped_and_deduplicated() {
+    let dir = repo_with_files(&[
+        "action.yaml",
+        ".github/actions/config.yml",
+        ".github/actions/setup/action.yml",
+        "tools/build/action.yaml",
+    ]);
+    let targets = [
+        "tools/build/action.yaml",
+        ".github/actions",
+        ".github/actions/config.yml",
+    ]
+    .map(PathBuf::from);
+    assert_eq!(
+        resolve_workflow_paths(dir.path(), &targets).unwrap(),
+        [".github/actions/config.yml", "tools/build/action.yaml"].map(PathBuf::from)
+    );
 }
 
 #[test]

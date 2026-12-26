@@ -8,7 +8,7 @@ use std::process::Command;
 
 use actioneer::{
     cache::resolve_cache_dir_with,
-    config::ActioneerConfig,
+    config::{ActioneerConfig, PinMode},
     github::{GitHubClient, GitHubError},
     scan::{AuditIssue, ScanError, scan_workspace},
 };
@@ -18,9 +18,11 @@ use tempfile::TempDir;
 
 const CURRENT: &str = "/repos/org/tools/git/ref/tags/v4.1.0";
 const TARGET: &str = "/repos/org/tools/git/ref/tags/v4.2.0";
+const TAGS: &str = "/repos/org/tools/tags?per_page=100&page=1";
 const RELEASES: &str = "/repos/org/tools/releases?per_page=100&page=1";
 const OLD: &str = include_str!("../testdata/github/git_ref_tag_lightweight.json");
 const NEW: &str = include_str!("../testdata/github/git_ref_branch_main.json");
+const OLD_SHA: &str = "a81bbbf8298c0fa03ea29cdc473d45769f953675";
 const NEW_SHA: &str = "b4ffde65f46336ab88eb53be808477a3936bae11";
 const LIST: &str = include_str!("../testdata/github/releases_checkout.json");
 const MIXED: &str = "name: Release
@@ -68,6 +70,356 @@ fn cli(root: &TempDir, args: &[&str], code: i32) -> Value {
         assert!(output.stderr.is_empty(), "{output:?}");
     }
     serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("expected JSON: {output:?}"))
+}
+
+fn tag_list(tags: &[(&str, &str)]) -> String {
+    let rows: Vec<_> = tags
+        .iter()
+        .map(|(name, sha)| serde_json::json!({"name": name, "commit": {"sha": sha}}))
+        .collect();
+    serde_json::to_string(&rows).unwrap()
+}
+
+#[test]
+fn mixed_styles_preserve_notes_and_spacing_through_a_second_scan() {
+    let source = format!(
+        concat!(
+            "jobs:\r\n",
+            "  build:\r\n",
+            "    steps:\r\n",
+            "      - uses: 'org/tools@v4.1.0'    # keep this note\r\n",
+            "      - uses: org/tools@{sha}  #  v4.1.0   keep 🚀  \r\n",
+            "      - uses: org/tools@v4.1.0 # v4.1.0 (build only)\r\n",
+            "      - uses: org/tools@v4",
+        ),
+        sha = OLD_SHA
+    );
+    let root = workspace(1, &source);
+    let path = root.path().join(".github/workflows/ci-000.yml");
+    let tags = tag_list(&[
+        ("v4.2.0", NEW_SHA),
+        ("v4", NEW_SHA),
+        ("v4.1.0", OLD_SHA),
+        ("v4.3.0-rc.1", OLD_SHA),
+    ]);
+    let server = MockGitHub::serve(&[
+        (CURRENT, 200, OLD),
+        (RELEASES, 200, "[]"),
+        (TAGS, 200, &tags),
+    ]);
+    let config = ActioneerConfig::default();
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    assert_eq!(report.stats.planned, 4);
+    server.assert_requests(&[CURRENT, RELEASES, TAGS]);
+    let pinned = cli(&root, &["update", "--apply"], 0);
+    assert_eq!(pinned["applied"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!(
+            concat!(
+                "jobs:\r\n",
+                "  build:\r\n",
+                "    steps:\r\n",
+                "      - uses: 'org/tools@{sha}'    # v4.2.0 keep this note\r\n",
+                "      - uses: org/tools@{sha}  #  v4.2.0   keep 🚀  \r\n",
+                "      - uses: org/tools@{sha} # v4.2.0 (build only)\r\n",
+                "      - uses: org/tools@{sha} # v4.2.0",
+            ),
+            sha = NEW_SHA
+        )
+    );
+    assert_eq!(cli(&root, &["audit"], 0)["stats"]["issues"], 0);
+    assert_eq!(cli(&root, &["update"], 0), serde_json::json!([]));
+
+    fs::write(&path, &source).unwrap();
+    fs::write(
+        root.path().join(".github/actioneer.toml"),
+        "pin = \"auto\"\n",
+    )
+    .unwrap();
+    let plan = cli(&root, &["update"], 0);
+    assert_eq!(plan.as_array().unwrap().len(), 3);
+    assert_eq!(plan[0]["to"]["label"], "v4.2.0");
+    assert_eq!(plan[1]["to"]["pin"], NEW_SHA);
+    assert_eq!(plan[1]["from"]["version"], "v4.1.0");
+    assert!(
+        plan[1]["to"]["label"]
+            .as_str()
+            .unwrap()
+            .contains("v4.2.0 (")
+    );
+    let preview = cli(&root, &["update", "--dry-run"], 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    let applied = cli(&root, &["update", "--apply"], 0);
+    assert_eq!(applied["applied"], preview["applied"]);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        source.replace("v4.1.0", "v4.2.0").replace(OLD_SHA, NEW_SHA)
+    );
+    assert_eq!(cli(&root, &["update"], 0), serde_json::json!([]));
+    assert_eq!(
+        cli(&root, &["update", "--pin", "sha"], 0)
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn individual_tag_refs_win_over_a_stale_tag_index_in_either_workflow_order() {
+    let root = workspace(1, "");
+    let major = "/repos/org/tools/git/ref/tags/v4";
+    // v4 has moved ahead of all published tags, so it must not be pinned backwards.
+    let tags = tag_list(&[("v4", OLD_SHA), ("v4.1.0", OLD_SHA), ("v4.2.0", OLD_SHA)]);
+    let server = MockGitHub::serve(&[
+        (major, 200, NEW),
+        (CURRENT, 200, OLD),
+        (RELEASES, 200, "[]"),
+        (TAGS, 200, &tags),
+    ]);
+    let config = ActioneerConfig::default();
+    let github = client(&root, &server, &config);
+    github.list_tags("org", "tools").unwrap();
+    github.resolve_ref("org", "tools", "v4").unwrap();
+    for (first, second) in [("v4.1.0", "v4"), ("v4", "v4.1.0")] {
+        let source = format!(
+            "jobs:\n  build:\n    steps:\n      - uses: org/tools@{first}\n      - uses: org/tools@{second}\n"
+        );
+        fs::write(root.path().join(".github/workflows/ci-000.yml"), source).unwrap();
+        let report = scan_workspace(root.path(), &[], &config, &github).unwrap();
+        let row = report
+            .all_references()
+            .find(|row| row.resolved.located.reference.raw == "org/tools@v4")
+            .unwrap();
+        assert_eq!(row.resolved.current.sha, NEW_SHA);
+        assert!(row.planned.is_none());
+        let offline = cli(&root, &["update"], 0);
+        assert_eq!(offline.as_array().unwrap().len(), 1);
+        assert_eq!(offline[0]["action"], "org/tools@v4.1.0");
+    }
+    server.assert_requests(&[major, CURRENT, RELEASES, TAGS]);
+}
+
+#[test]
+fn auto_falls_back_to_the_exact_version_when_the_alias_is_too_young() {
+    let source = "jobs:\n  build:\n    steps:\n      - uses: org/tools@v4.1\n";
+    let root = workspace(1, source);
+    let current = "/repos/org/tools/git/ref/tags/v4.1";
+    let alias = "/repos/org/tools/git/ref/tags/v4.2";
+    let mut list: Vec<Value> = serde_json::from_str(LIST).unwrap();
+    list.push(serde_json::json!({
+        "tag_name": "v4.2",
+        "published_at": "9999-06-01T00:00:00Z",
+        "prerelease": false,
+    }));
+    let server = MockGitHub::serve(&[
+        (current, 200, OLD),
+        (RELEASES, 200, &serde_json::to_string(&list).unwrap()),
+        (TARGET, 200, NEW),
+        (alias, 200, NEW),
+    ]);
+    let config = ActioneerConfig {
+        pin: PinMode::Auto,
+        min_release_age: Some("7d".parse().unwrap()),
+        ..Default::default()
+    };
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    assert_eq!(
+        report.workflows[0].references[0]
+            .planned
+            .as_ref()
+            .unwrap()
+            .to_ref,
+        "v4.2.0"
+    );
+    server.assert_requests(&[current, RELEASES, TARGET]);
+    cli(
+        &root,
+        &[
+            "update",
+            "--apply",
+            "--pin",
+            "auto",
+            "--min-release-age",
+            "7d",
+        ],
+        0,
+    );
+    cli(
+        &root,
+        &["audit", "--pin", "auto", "--min-release-age", "7d"],
+        0,
+    );
+}
+
+#[test]
+fn auto_moves_only_to_matching_published_aliases_at_the_requested_level() {
+    let root = workspace(
+        1,
+        "jobs:\n  build:\n    steps:\n      - uses: org/tools@v4\n      - uses: org/tools/sub@v4.1\n",
+    );
+    let tags = tag_list(&[
+        ("v4", OLD_SHA),
+        ("v4.1", OLD_SHA),
+        ("v4.2", NEW_SHA),
+        ("v4.2.0", NEW_SHA),
+        ("v5", NEW_SHA),
+        ("v5.1", OLD_SHA),
+        ("v5.1.0", NEW_SHA),
+    ]);
+    let major = "/repos/org/tools/git/ref/tags/v4";
+    let server = MockGitHub::serve(&[(major, 200, OLD), (RELEASES, 200, "[]"), (TAGS, 200, &tags)]);
+    let config = ActioneerConfig::default();
+    scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    server.assert_requests(&[major, RELEASES, TAGS]);
+    let plan = |level| cli(&root, &["update", "--pin", "auto", "--update", level], 0);
+    assert_eq!(plan("patch"), serde_json::json!([]));
+    let audit = |level| cli(&root, &["audit", "--pin", "auto", "--update", level], 1);
+    assert_eq!(audit("patch")["stats"]["config_blocked"], 2);
+    assert_eq!(audit("minor")["stats"]["config_blocked"], 1);
+    assert_eq!(audit("major")["stats"]["config_blocked"], 0);
+    let minor = plan("minor");
+    assert_eq!(minor.as_array().unwrap().len(), 1);
+    assert_eq!(minor[0]["to"]["pin"], "v4.2");
+    let major = plan("major");
+    assert_eq!(major[0]["to"]["pin"], "v5");
+    // v5.1 points to a different commit, so use the precise tag instead.
+    assert_eq!(major[1]["to"]["pin"], "v5.1.0");
+}
+
+#[test]
+fn a_missing_alias_falls_back_to_the_release_but_a_server_error_blocks_the_update() {
+    let source = "jobs:\n  build:\n    steps:\n      - uses: org/tools@v4.1 # v4.1.0-rc.1 build\n";
+    let current = "/repos/org/tools/git/ref/tags/v4.1";
+    let alias = "/repos/org/tools/git/ref/tags/v4.2";
+    let config = ActioneerConfig {
+        pin: PinMode::Auto,
+        ..Default::default()
+    };
+    for status in [404, 503] {
+        let root = workspace(1, source);
+        let server = MockGitHub::serve(&[
+            (current, 200, OLD),
+            (RELEASES, 200, LIST),
+            (TARGET, 200, NEW),
+            (alias, status, "unavailable"),
+        ]);
+        let report =
+            scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+        server.assert_requests(&[current, RELEASES, TARGET, alias]);
+        assert!(
+            report
+                .all_references()
+                .next()
+                .unwrap()
+                .issues
+                .iter()
+                .any(|issue| matches!(issue, AuditIssue::CommentMismatch { .. }))
+        );
+        if status == 503 {
+            assert_eq!(report.stats.planned, 0);
+            assert_eq!(report.unresolved_references().count(), 1);
+            continue;
+        }
+        assert_eq!(report.stats.planned, 1);
+        assert_eq!(
+            report.workflows[0].references[0]
+                .planned
+                .as_ref()
+                .unwrap()
+                .to_ref,
+            "v4.2.0"
+        );
+        cli(&root, &["update", "--pin", "auto", "--apply"], 0);
+        assert_eq!(
+            fs::read_to_string(root.path().join(".github/workflows/ci-000.yml")).unwrap(),
+            source.replace("@v4.1 # v4.1.0-rc.1", "@v4.2.0 # v4.2.0")
+        );
+    }
+}
+
+#[test]
+fn tags_never_bypass_release_age_or_hide_a_failed_fetch() {
+    let root = workspace(2, MIXED);
+    let server = MockGitHub::serve(&[
+        (CURRENT, 200, OLD),
+        (RELEASES, 200, "[]"),
+        (TAGS, 503, "down"),
+    ]);
+    let config = ActioneerConfig {
+        min_release_age: Some("7d".parse().unwrap()),
+        ..Default::default()
+    };
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    assert_eq!(report.stats.planned, 0);
+    server.assert_requests(&[CURRENT, RELEASES]);
+    let config = ActioneerConfig::default();
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    server.assert_requests(&[CURRENT, RELEASES, TAGS]);
+    assert_eq!(report.unresolved_references().count(), 6);
+    assert!(
+        report
+            .unresolved_references()
+            .all(|(_, message)| message.contains("tag list"))
+    );
+}
+
+#[test]
+fn composite_actions_are_scanned_once_and_explicit_targets_never_expand() {
+    let root = workspace(
+        1,
+        "jobs:\n  build:\n    steps:\n      - uses: ./tools/build\n      - uses: org/tools@v4.1.0\n",
+    );
+    let manifest = "runs:\n  using: composite\n  steps:\n    - uses: ./tools/build\n    - uses: org/tools/lint@v4.1.0\n";
+    // Only the build action refers to lint, which in turn refers back to build.
+    let nested = manifest.replace("./tools/build", "./tools/lint");
+    let paths = [
+        ("action.yml", manifest),
+        (".github/actions/check/action.yml", manifest),
+        ("tools/build/action.yaml", nested.as_str()),
+        ("tools/lint/action.yml", manifest),
+    ];
+    for (path, manifest) in paths {
+        let file = root.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, manifest).unwrap();
+    }
+    let server = MockGitHub::serve(&[
+        (CURRENT, 200, OLD),
+        (TARGET, 200, NEW),
+        (RELEASES, 200, LIST),
+    ]);
+    let config = ActioneerConfig::default();
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    server.assert_requests(&[CURRENT, RELEASES, TARGET]);
+    assert_eq!(report.stats.workflows, 1 + paths.len());
+    assert_eq!(report.stats.planned, 1 + paths.len());
+    let only_ci = cli(&root, &["update", ".github/workflows", "--apply"], 0);
+    assert_eq!(only_ci["applied"].as_array().unwrap().len(), 1);
+    for (path, manifest) in paths {
+        assert_eq!(
+            fs::read_to_string(root.path().join(path)).unwrap(),
+            manifest
+        );
+    }
+    let applied = cli(&root, &["update", "--pin", "auto", "--apply"], 0);
+    assert_eq!(applied["applied"].as_array().unwrap().len(), paths.len());
+    for (path, manifest) in paths {
+        assert_eq!(
+            fs::read_to_string(root.path().join(path)).unwrap(),
+            manifest.replace("v4.1.0", "v4.2.0")
+        );
+    }
+    assert_eq!(
+        cli(&root, &["update", "--pin", "auto"], 0),
+        serde_json::json!([])
+    );
 }
 
 #[test]
@@ -178,6 +530,40 @@ fn already_current_release_can_be_pinned_without_a_version_bump() {
         cli(&root, &["update", "--pin", "tag"], 0),
         serde_json::json!([])
     );
+}
+
+#[test]
+fn repository_requests_overlap_but_results_keep_workflow_order() {
+    let source = "jobs:\n  build:\n    steps:\n      - uses: Org/Other@v4.1.0\n      - uses: org/tools@v4.1.0\n      - uses: org/other@v4.1.0\n";
+    let root = workspace(2, source);
+    let other = "/repos/Org/Other/git/ref/tags/v4.1.0";
+    let list = "/repos/Org/Other/releases?per_page=100&page=1";
+    let target = "/repos/Org/Other/git/ref/tags/v4.2.0";
+    let server = MockGitHub::serve_after_connections(
+        &[
+            (other, 200, OLD),
+            (list, 200, LIST),
+            (target, 200, NEW),
+            (CURRENT, 200, OLD),
+            (RELEASES, 200, LIST),
+            (TARGET, 200, NEW),
+        ],
+        2,
+    );
+    let config = ActioneerConfig::default();
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    server.assert_requests(&[other, list, target, CURRENT, RELEASES, TARGET]);
+    assert_eq!(report.stats.planned, 6);
+    let offline = cli(&root, &["update"], 0);
+    for (i, row) in offline.as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            row["action"],
+            ["Org/Other@v4.1.0", "org/tools@v4.1.0", "org/other@v4.1.0"][i % 3]
+        );
+        assert_eq!(row["line"], 4 + i % 3);
+    }
+    assert_eq!(offline.as_array().unwrap().len(), 6);
 }
 
 #[test]
@@ -347,10 +733,9 @@ fn failed_target_or_release_list_is_not_reported_as_up_to_date() {
 
 #[test]
 fn verified_sha_uses_the_release_date_and_respects_the_age_gate() {
-    let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675";
     let root = workspace(
         1,
-        &format!("jobs:\n  build:\n    steps:\n      - uses: org/tools@{sha} # v4.1.0\n"),
+        &format!("jobs:\n  build:\n    steps:\n      - uses: org/tools@{OLD_SHA} # v4.1.0\n"),
     );
     let list = LIST.replace("2020-06-01", "9999-06-01");
     let server = MockGitHub::serve(&[(CURRENT, 200, OLD), (RELEASES, 200, &list)]);
@@ -367,6 +752,44 @@ fn verified_sha_uses_the_release_date_and_respects_the_age_gate() {
         report.workflows[0].references[0].issues.as_slice(),
         [AuditIssue::ReleaseTooYoung { .. }]
     ));
+}
+
+#[test]
+fn a_rate_limit_stops_queued_repositories_but_not_the_next_scan() {
+    let mut source = String::from("jobs:\n  build:\n    steps:\n");
+    let paths: Vec<_> = (0..12)
+        .map(|id| {
+            source.push_str(&format!("      - uses: org/tool-{id}@v1\n"));
+            format!("/repos/org/tool-{id}/git/ref/tags/v1")
+        })
+        .collect();
+    let root = workspace(1, &source);
+    let routes: Vec<_> = paths
+        .iter()
+        .map(|path| (path.as_str(), 429, "rate limited"))
+        .collect();
+    let server = MockGitHub::serve_after_connections(&routes, 4);
+    let config = ActioneerConfig::default();
+    let github = client(&root, &server, &config);
+    let scan = || scan_workspace(root.path(), &[], &config, &github);
+    assert!(matches!(
+        scan(),
+        Err(ScanError::GitHub(GitHubError::RateLimited))
+    ));
+    let mut expected: Vec<_> = paths[..4].iter().map(String::as_str).collect();
+    server.assert_requests(&expected);
+
+    fs::write(
+        root.path().join(".github/workflows/ci-000.yml"),
+        "jobs:\n  build:\n    steps:\n      - uses: org/tool-4@v1\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        scan(),
+        Err(ScanError::GitHub(GitHubError::RateLimited))
+    ));
+    expected.push(&paths[4]);
+    server.assert_requests(&expected);
 }
 
 #[test]

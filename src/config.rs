@@ -17,6 +17,8 @@ pub enum PinMode {
     Sha,
     /// Write the selected release tag directly.
     Tag,
+    /// Keep each reference pinned by tag or by commit, as written.
+    Auto,
 }
 
 impl fmt::Display for PinMode {
@@ -24,6 +26,7 @@ impl fmt::Display for PinMode {
         match self {
             Self::Sha => write!(f, "sha"),
             Self::Tag => write!(f, "tag"),
+            Self::Auto => write!(f, "auto"),
         }
     }
 }
@@ -35,8 +38,9 @@ impl FromStr for PinMode {
         match s {
             "sha" => Ok(Self::Sha),
             "tag" => Ok(Self::Tag),
+            "auto" => Ok(Self::Auto),
             _ => Err(format!(
-                "unknown pin mode {s:?}; expected \"sha\" or \"tag\""
+                "unknown pin mode {s:?}; expected \"sha\", \"tag\", or \"auto\""
             )),
         }
     }

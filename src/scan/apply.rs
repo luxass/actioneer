@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::atomic_write::write_atomic;
 use crate::config::ActioneerConfig;
-use crate::engine::{join_uses_line as join, parse_workflow, split_uses_line as split};
+use crate::engine::{parse_workflow, split_uses_line as split};
 
 use super::ScanError;
 use super::display::{plan_from_label, plan_to_label};
@@ -189,8 +189,7 @@ fn apply_one_line(
         .get_mut(line_index)
         .ok_or_else(|| format!("line {line_no} no longer exists"))?;
 
-    let body = line.trim_end_matches([' ', '\t', '\r', '\n']);
-    let uses = split(body).ok_or_else(|| format!("line {line_no} is not a uses: line"))?;
+    let uses = split(line).ok_or_else(|| format!("line {line_no} is not a uses: line"))?;
 
     if uses.value != action_ref.raw || jobs_by_line.get(&line_no) != Some(&action_ref.job_id) {
         return Err(format!(
@@ -204,11 +203,8 @@ fn apply_one_line(
     }
 
     let new_value = target_value(action_ref.raw.as_str(), planned);
-    let new_comment = target_comment(config.pin, planned, action_ref);
-    let mut new_line = join(&uses, &new_value, new_comment);
-    // Keep this line's trailing whitespace and terminator (CRLF, LF or none).
-    new_line.push_str(&line[body.len()..]);
-    *line = Cow::Owned(new_line);
+    let new_comment = target_comment(action_ref, planned);
+    *line = Cow::Owned(uses.replace_in(line, &new_value, new_comment.as_deref()));
 
     Ok(AppliedChange {
         workflow_path: target.workflow_path.clone(),

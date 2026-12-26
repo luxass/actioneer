@@ -360,17 +360,36 @@ test "audit_tier_local_action_is_secondary" {
 }
 
 test "is_updatable_action_true" {
-    assert is_updatable(.Action)
+    assert is_updatable(engine_reference("actions/checkout@v4", "build", .None))
 }
 
 test "is_updatable_reusable_workflow_false" {
-    assert !is_updatable(.ReusableWorkflow)
+    let doc = single_step_workflow("build", "org/lib/.github/workflows/test.yml@v1").value()?
+    assert !is_updatable(doc.references[0])
+}
+
+test "is_updatable_reusable_workflow_depends_on_location" {
+    let source = """
+        jobs:
+          a:
+            uses: ./.github/workflows/test.yml
+          b:
+            uses: org/lib/.github/workflows/test.yaml@v1
+          c:
+            steps:
+              - uses: org/lib/.github/workflows/test.yaml@v1
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 3
+    assert !is_updatable(doc.references[0])
+    assert is_updatable(doc.references[1])
+    assert !is_updatable(doc.references[2])
 }
 
 test "is_updatable_docker_false" {
-    assert !is_updatable(.Docker)
+    assert !is_updatable(engine_reference("docker://alpine:3.14", "build", .None))
 }
 
 test "is_updatable_local_action_false" {
-    assert !is_updatable(.LocalAction)
+    assert !is_updatable(engine_reference("./my-action", "build", .None))
 }

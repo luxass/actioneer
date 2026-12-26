@@ -42,6 +42,61 @@ test "a matching line in a script is not a workflow step" {
     }
 }
 
+test "a stale script target does not prevent applying a real reference in the same file" {
+    provide { std.sys.MemFs } {
+        let scanned = "jobs:\n  ci:\n    steps:\n      -   name: Checkout\n          uses: actions/checkout@v4.1.0\n      - uses: actions/checkout@v4.1.0\n"
+        let source = scanned.replace("-   name: Checkout", "- run: |")
+        std.sys.write_text("ci.yml", source)?
+        let report = apply_all_tags(tag_bump_rows("ci.yml", scanned)?, false)
+        assert report.failures.len() == 1
+        assert report.failures[0].line == 5
+        assert report.applied.len() == 1
+        assert report.applied[0].line == 6
+        assert std.sys.Fs.read_text("ci.yml")? == source.replace("- uses: actions/checkout@v4.1.0", "- uses: actions/checkout@v4.2.0")
+    }
+}
+
+test "apply rejects invalid YAML and invalid source lines without writing" {
+    provide { std.sys.MemFs } {
+        let invalid = "jobs:\n  ci:\n    steps:\n      - uses: example/tool@v1\n    bad: ["
+        std.sys.write_text("ci.yml", invalid)?
+        let failed = apply_updates([example_row()], [0], Config { pin: .Tag })
+        assert failed.applied.is_empty()
+        assert failed.failures.len() == 1
+        assert failed.failures[0].message.contains("YAML parse error")
+        assert std.sys.Fs.read_text("ci.yml")? == invalid
+        let source = "jobs:\n  ci:\n    steps:\n      - uses: example/tool@v1\n"
+        std.sys.write_text("ci.yml", source)?
+        let row = example_row()
+        let invalid_lines: Vec<u64> = [0, 5]
+        for line in invalid_lines {
+            row.reference.line = .Some(line)
+            let report = apply_updates([row.clone()], [0], Config { pin: .Tag })
+            assert report.applied.is_empty()
+            assert report.failures.len() == 1
+            assert report.failures[0].line == line
+            let expected = if line == 0 { "invalid line number 0" } else { "line 5 no longer exists" }
+            assert report.failures[0].message == expected
+            assert std.sys.Fs.read_text("ci.yml")? == source
+        }
+    }
+}
+
+test "apply validates replacement YAML before publishing changes" {
+    provide { std.sys.MemFs } {
+        let source = "jobs:\n  ci:\n    steps:\n      - uses: example/tool@v1\n"
+        std.sys.write_text("ci.yml", source)?
+        let row = example_row()
+        for pin in ["v2 # unexpected comment", "v2\n      - run: echo extra"] {
+            row.plan.to_ref = pin.clone()
+            let report = apply_updates([row.clone()], [0], Config { pin: .Tag })
+            assert report.applied.is_empty()
+            assert report.failures.len() == 1
+            assert std.sys.Fs.read_text("ci.yml")? == source
+        }
+    }
+}
+
 test "apply reports missing workflow without claiming success" {
     provide { std.sys.MemFs } {
         let result = apply_updates([example_row()], [0], Config {})

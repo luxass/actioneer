@@ -1,6 +1,6 @@
 # Engine - living specification
 
-> **Version:** v0.1 (2026-06-27)
+> **Version:** v0.2
 > This document tracks design decisions, assumptions, and open questions for the
 > `actioneer::engine` module. Update it when the design changes.
 
@@ -23,7 +23,7 @@ It does **no** I/O, no network requests, and no file discovery.
         │
         ├─ parse_uses() per raw string
         │
-        └─ assign_line_numbers() (forward scan)
+        └─ match borrowed YAML values to standalone source lines
                 │
                 ▼
          WorkflowDocument { name, references: Vec<ActionReference> }
@@ -34,7 +34,8 @@ It does **no** I/O, no network requests, and no file discovery.
 | Path | Role |
 |------|------|
 | `src/engine/mod.rs` | Public types: `ActionReference`, `AuditTier`, `PinKind`, `ReferenceKind`, `WorkflowDocument`, `ParseError`, `CommentMatch`; public functions: `parse_workflow`, `comment_matches_ref` |
-| `src/engine/parse.rs` | `parse_workflow` + `assign_line_numbers` + `extract_uses_comment`; internal `RawWorkflow`/`RawJob`/`RawStep` serde structs |
+| `src/engine/parse.rs` | `parse_workflow`, borrowed YAML values, and source positions |
+| `src/engine/uses_line.rs` | Split and rebuild standalone `uses:` lines and their comments |
 | `src/engine/reference.rs` | `parse_uses` + `classify_ref` |
 | `testdata/workflows/` | YAML fixtures for integration tests |
 | `tests/engine.rs` | Integration test suite |
@@ -168,19 +169,10 @@ action. The GHA schema enforces this.
 
 ### Inline comment extraction (Renovate-style pinning)
 
-`serde_yaml` strips YAML comments before deserialization, so the trailing comment on a
-`uses:` line is not available through normal deserialization. The forward scanner in
-`assign_line_numbers` re-reads the raw source to extract it.
-
-**Extraction rules:**
-
-- Comment is everything after the first `#` on the same line as the `uses:` key.
-- Leading/trailing whitespace in the comment is stripped.
-- A bare `#` with no text after it → `line_comment: None`.
-- A `#` inside a quoted `uses:` value is NOT treated as a comment delimiter (e.g.
-  `uses: "owner/repo@ref"` - the closing quote is found first, then `#` is searched
-  in the remainder).
-- Stored in `ActionReference::line_comment`.
+`serde_yaml` discards comments. The engine reads the original line to recover the
+comment in `ActionReference::line_comment`. A comment starts with `#` after
+whitespace outside the value. The engine trims the comment and treats an empty
+comment as `None`. A `#` inside a quoted value belongs to the value.
 
 **Matching via `comment_matches_ref`:**
 
@@ -191,20 +183,18 @@ action. The GHA schema enforces this.
 | `pin_kind == FullSha` and `line_comment` contains `git_ref` | `Match` |
 | Anything else | `Mismatch { comment, expected }` |
 
-The `line` + `line_comment` fields together provide everything the apply layer
-needs to locate and rewrite the comment without a full YAML re-parse.
-
 ### Line tracking
 
-After YAML deserialization, a forward scan of the raw content matches each reference
-to the next `uses:` line in document order. The scanner handles both:
-- `        uses: value` (key on its own line inside a mapping block)
-- `      - uses: value` (key as the first key on an inline sequence entry)
+`serde_yaml` can borrow a plain or unescaped quoted value from the input.
+The engine records the start position of each borrowed `uses:` value.
+It then scans standalone `uses:` and `- uses:` lines once.
+Both the start position and the value must match before the engine records a line number and comment.
+Repeated values have distinct positions. Text inside a `run:` script cannot claim the line of a real reference.
 
-**Limitation:** If the same `uses:` value appears multiple times in a job and references
-happen to be extracted out of source order (e.g., due to future async processing), line
-numbers may be off by one occurrence. For v0.1 this is acceptable; a proper solution
-would use a YAML parser that exposes source marks (e.g., `marked_yaml`).
+If the parser must copy the value, the engine keeps the reference without a line number.
+The same rule applies to flow mappings and shared positions such as YAML aliases.
+If an update needs a line that the engine cannot locate, the scanner reports `ResolutionFailed`.
+Apply parses the file again to make sure that the line still belongs to the same job.
 
 ### YAML library choice
 
@@ -221,8 +211,7 @@ are extracted), so no conflict with YAML 1.1 boolean parsing of `on`.
 ### IndexMap for job order
 
 `jobs:` is deserialized into `IndexMap<String, RawJob>` (from the `indexmap` crate) to
-preserve document order. This is required for the line-number scan to work correctly.
-`HashMap` would give arbitrary iteration order.
+preserve document order in reports and the update screen.
 
 ### SHA threshold
 

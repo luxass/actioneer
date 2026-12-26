@@ -24,14 +24,35 @@ pub struct UsesLine {
     pub comment: Option<String>,
 }
 
-/// Split a source line that contains a `uses:` key.
+/// Split a standalone `uses:` or `- uses:` entry, not a mention inside other text.
 pub fn split(line: &str) -> Option<UsesLine> {
     let value_start = uses_value_start(line)?;
-    let head = line[..value_start].to_string();
-    let (quote, value, comment) = parse_uses_value(line[value_start..].trim_start())?;
+    let rest = line[value_start..].trim_end_matches([' ', '\t', '\r', '\n']);
+    let (quote, value, tail) = if let Some(inner) = rest.strip_prefix('"') {
+        let (value, tail) = inner.split_once('"')?;
+        (QuoteStyle::Double, value, tail)
+    } else if let Some(inner) = rest.strip_prefix('\'') {
+        let (value, tail) = inner.split_once('\'')?;
+        (QuoteStyle::Single, value, tail)
+    } else {
+        let value = rest.split('#').next()?.trim_end_matches([' ', '\t']);
+        (QuoteStyle::None, value, &rest[value.len()..])
+    };
+    if value.is_empty() {
+        return None;
+    }
+
+    // Never discard unexpected text after a closing quote or treat an attached
+    // `#` in the value as the start of a YAML comment.
+    let comment = if tail.is_empty() {
+        None
+    } else {
+        let text = after_yaml_space(tail)?.strip_prefix('#')?.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    };
     Some(UsesLine {
-        head,
-        value,
+        head: line[..value_start].to_string(),
+        value: value.to_string(),
         quote,
         comment,
     })
@@ -48,69 +69,17 @@ pub fn join(line: &UsesLine, value: &str, comment: Option<&str>) -> String {
 
 /// Byte index in `line` where the `uses:` value begins.
 pub fn uses_value_start(line: &str) -> Option<usize> {
-    let trimmed = line.trim_start();
-    let indent = line.len() - trimmed.len();
-    let after_dash = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-    let dash_len = trimmed.len() - after_dash.len();
-    let uses_rel = after_dash.find("uses:")?;
-    let after_key = &after_dash[uses_rel + "uses:".len()..];
-    let ws = after_key.len() - after_key.trim_start().len();
-    Some(indent + dash_len + uses_rel + "uses:".len() + ws)
+    let mut key = line.trim_start_matches([' ', '\t']);
+    if let Some(rest) = key.strip_prefix('-') {
+        key = after_yaml_space(rest)?;
+    }
+    let value = after_yaml_space(key.strip_prefix("uses:")?)?;
+    Some(line.len() - value.len())
 }
 
-/// Parse the value and comment from the text after `uses:` (already past leading ws).
-pub(crate) fn parse_value_and_comment(rest: &str) -> (String, Option<String>) {
-    let trimmed = rest.trim();
-
-    if let Some(inner) = trimmed.strip_prefix('"') {
-        if let Some(close) = inner.find('"') {
-            let value = &inner[..close];
-            let remainder = &inner[close + 1..];
-            return (value.to_string(), comment_from_remainder(remainder));
-        }
-    } else if let Some(inner) = trimmed.strip_prefix('\'')
-        && let Some(close) = inner.find('\'')
-    {
-        let value = &inner[..close];
-        let remainder = &inner[close + 1..];
-        return (value.to_string(), comment_from_remainder(remainder));
-    }
-
-    if let Some(hash) = trimmed.find('#') {
-        let value = trimmed[..hash].trim_end();
-        let comment_text = trimmed[hash + 1..].trim();
-        return (
-            value.to_string(),
-            if comment_text.is_empty() {
-                None
-            } else {
-                Some(comment_text.to_string())
-            },
-        );
-    }
-
-    (trimmed.to_string(), None)
-}
-
-fn parse_uses_value(rest: &str) -> Option<(QuoteStyle, String, Option<String>)> {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let quote = if trimmed.starts_with('"') {
-        QuoteStyle::Double
-    } else if trimmed.starts_with('\'') {
-        QuoteStyle::Single
-    } else {
-        QuoteStyle::None
-    };
-
-    let (value, comment) = parse_value_and_comment(rest);
-    if value.is_empty() {
-        return None;
-    }
-    Some((quote, value, comment))
+fn after_yaml_space(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix([' ', '\t'])?;
+    Some(rest.trim_start_matches([' ', '\t']))
 }
 
 fn format_uses_value(value: &str, quote: QuoteStyle, comment: Option<&str>) -> String {
@@ -125,19 +94,36 @@ fn format_uses_value(value: &str, quote: QuoteStyle, comment: Option<&str>) -> S
     }
 }
 
-fn comment_from_remainder(remainder: &str) -> Option<String> {
-    let hash = remainder.find('#')?;
-    let text = remainder[hash + 1..].trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_requires_a_standalone_key_and_a_complete_value() {
+        for line in [
+            "   # - uses: actions/checkout@v4",
+            "   - # uses: actions/checkout@v4",
+            "   - run: echo uses: actions/checkout@v4",
+            "   other-uses: actions/checkout@v4",
+            "   -uses: actions/checkout@v4",
+            "   uses:actions/checkout@v4",
+            "   uses: 'actions/checkout@v4",
+            "   uses: \"actions/checkout@v4\" extra # v4",
+            "   uses: actions/checkout@v4# v4",
+        ] {
+            assert!(split(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn split_keeps_spacing_and_quoted_hashes() {
+        let line = "  -   uses:  'owner/repo@ref#1'  #  tag  ";
+        let parts = split(line).unwrap();
+        assert_eq!(parts.head, "  -   uses:  ");
+        assert_eq!(parts.value, "owner/repo@ref#1");
+        assert_eq!(parts.comment.as_deref(), Some("tag"));
+        assert_eq!(parts.quote, QuoteStyle::Single);
+    }
 
     #[test]
     fn split_unquoted_with_comment() {

@@ -193,9 +193,8 @@ pub struct ActionReference {
 
     /// 1-based line number in the source file where the `uses:` key appears.
     ///
-    /// Determined by a sequential forward scan of the raw content after YAML
-    /// deserialization. Accurate as long as the same `uses:` value does not appear
-    /// multiple times in the same document; see `docs/engine.md` § "Line tracking".
+    /// Missing when the source scanner cannot unambiguously match this value
+    /// to a standalone `uses:` line. See `docs/engine.md` § "Line tracking".
     pub line: Option<u32>,
 
     /// Trailing comment on the `uses:` line, if present.

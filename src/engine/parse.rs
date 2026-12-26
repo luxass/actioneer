@@ -3,12 +3,15 @@
 //! This module owns the internal `Raw*` types used only for serde deserialization
 //! and the line-number scan. None of the `Raw*` types are part of the public API.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use indexmap::IndexMap;
 use serde::Deserialize;
 
 use super::{
-    ActionReference, ParseError, WorkflowDocument, reference::parse_uses,
-    uses_line::parse_value_and_comment,
+    ActionReference, ParseError, QuoteStyle, WorkflowDocument, reference::parse_uses,
+    uses_line::split,
 };
 
 /// Parse a GitHub Actions workflow from its raw YAML content.
@@ -26,50 +29,57 @@ pub fn parse_workflow(content: &str) -> Result<WorkflowDocument, ParseError> {
     let raw: RawWorkflow = serde_yaml::from_str(content)?;
     let mut references = Vec::new();
 
+    // serde_yaml borrows plain and unescaped quoted scalars from the input.
+    // Match their positions, not their text: an identical string can occur in
+    // another step, a run script or a comment. Never guess for owned values.
+    let mut positions = HashMap::new();
     for (job_id, job) in &raw.jobs {
-        // Job-level reusable-workflow call.
-        if let Some(raw_uses) = &job.uses {
-            let p = parse_uses(raw_uses);
+        let mut push = |uses: &RawUses<'_>, step_index, step_name| {
+            if let Cow::Borrowed(value) = &uses.0 {
+                positions
+                    .entry(value.as_ptr().addr())
+                    .and_modify(|slot| *slot = None) // More than one use of a YAML anchor.
+                    .or_insert(Some(references.len()));
+            }
+            let parsed = parse_uses(&uses.0);
             references.push(ActionReference {
-                raw: raw_uses.clone(),
-                kind: p.kind,
-                pin_kind: p.pin_kind,
-                owner: p.owner,
-                repo: p.repo,
-                subpath: p.subpath,
-                git_ref: p.git_ref,
-                step_name: None,
+                raw: uses.0.to_string(),
+                kind: parsed.kind,
+                pin_kind: parsed.pin_kind,
+                owner: parsed.owner,
+                repo: parsed.repo,
+                subpath: parsed.subpath,
+                git_ref: parsed.git_ref,
+                step_name,
                 job_id: job_id.clone(),
                 job_name: job.name.clone(),
-                step_index: None,
+                step_index,
                 line: None,
                 line_comment: None,
             });
+        };
+        if let Some(uses) = &job.uses {
+            push(uses, None, None);
         }
-
-        for (idx, step) in job.steps.iter().enumerate() {
-            if let Some(raw_uses) = &step.uses {
-                let p = parse_uses(raw_uses);
-                references.push(ActionReference {
-                    raw: raw_uses.clone(),
-                    kind: p.kind,
-                    pin_kind: p.pin_kind,
-                    owner: p.owner,
-                    repo: p.repo,
-                    subpath: p.subpath,
-                    git_ref: p.git_ref,
-                    step_name: step.name.clone(),
-                    job_id: job_id.clone(),
-                    job_name: job.name.clone(),
-                    step_index: Some(idx),
-                    line: None,
-                    line_comment: None,
-                });
+        for (index, step) in job.steps.iter().enumerate() {
+            if let Some(uses) = &step.uses {
+                push(uses, Some(index), step.name.clone());
             }
         }
     }
 
-    assign_line_numbers(content, &mut references);
+    for (line_no, line) in (1..=u32::MAX).zip(content.lines()) {
+        let Some(uses) = split(line) else { continue };
+        let start = uses.head.len() + usize::from(uses.quote != QuoteStyle::None);
+        let position = line[start..].as_ptr().addr();
+        if let Some(&Some(index)) = positions.get(&position) {
+            let reference = &mut references[index];
+            if reference.raw == uses.value {
+                reference.line = Some(line_no);
+                reference.line_comment = uses.comment;
+            }
+        }
+    }
 
     Ok(WorkflowDocument {
         name: raw.name,
@@ -77,62 +87,71 @@ pub fn parse_workflow(content: &str) -> Result<WorkflowDocument, ParseError> {
     })
 }
 
-/// Scan `content` line by line to assign 1-based line numbers and extract trailing
-/// comments from each reference's `uses:` line.
-///
-/// The scan cursor advances monotonically: each reference consumes the next
-/// matching `uses:` line. This works correctly as long as references are passed
-/// in document order (which [`parse_workflow`] guarantees via [`IndexMap`] job
-/// order and sequential step iteration).
-///
-/// Limitation: if the same `uses:` value appears multiple times within a single
-/// job and out-of-order relative to the source, line assignment may be off by
-/// one occurrence. See `docs/engine.md` § "Line tracking".
-fn assign_line_numbers(content: &str, refs: &mut [ActionReference]) {
-    let lines: Vec<&str> = content.lines().collect();
-    let mut cursor = 0usize;
+#[derive(Deserialize)]
+struct RawWorkflow<'a> {
+    name: Option<String>,
+    #[serde(default, borrow)]
+    jobs: IndexMap<String, RawJob<'a>>,
+}
 
-    for reference in refs.iter_mut() {
-        while cursor < lines.len() {
-            let trimmed = lines[cursor].trim();
-            // A `uses:` key can appear as `uses: val` (inside a mapping block)
-            // or as `- uses: val` (first key on an inline sequence entry).
-            let uses_part = trimmed
-                .strip_prefix("- ")
-                .map(str::trim_start)
-                .unwrap_or(trimmed);
-            if let Some(rest) = uses_part.strip_prefix("uses:") {
-                let (val, comment) = parse_value_and_comment(rest);
-                if val == reference.raw {
-                    reference.line = Some(cursor as u32 + 1);
-                    reference.line_comment = comment;
-                    cursor += 1;
-                    break;
-                }
-            }
-            cursor += 1;
-        }
+#[derive(Deserialize)]
+struct RawJob<'a> {
+    name: Option<String>,
+    #[serde(borrow)]
+    uses: Option<RawUses<'a>>,
+    #[serde(default, borrow)]
+    steps: Vec<RawStep<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawStep<'a> {
+    name: Option<String>,
+    #[serde(borrow)]
+    uses: Option<RawUses<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct RawUses<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlocatable_reference_does_not_hide_later_repeated_uses() {
+        let doc = parse_workflow(concat!(
+            "jobs:\n  test:\n    steps:\n",
+            "      - { uses: actions/cache@v4 }\n",
+            "      - uses: actions/checkout@v4 # first\r\n",
+            "      - name: Again\n",
+            "        uses: 'actions/checkout@v4' # second",
+        ))
+        .unwrap();
+        let refs = doc.references;
+        assert_eq!(refs[0].line, None);
+        assert_eq!(refs[1].line, Some(5));
+        assert_eq!(refs[1].line_comment.as_deref(), Some("first"));
+        assert_eq!(refs[2].line, Some(7));
+        assert_eq!(refs[2].line_comment.as_deref(), Some("second"));
     }
-}
 
-#[derive(Debug, Deserialize)]
-struct RawWorkflow {
-    name: Option<String>,
-    #[serde(default)]
-    jobs: IndexMap<String, RawJob>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawJob {
-    name: Option<String>,
-    /// Job-level reusable-workflow call (`jobs.<id>.uses`).
-    uses: Option<String>,
-    #[serde(default)]
-    steps: Vec<RawStep>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawStep {
-    name: Option<String>,
-    uses: Option<String>,
+    #[test]
+    fn source_positions_distinguish_flow_mappings_scripts_and_repeated_values() {
+        let doc = parse_workflow(concat!(
+            "jobs:\n  test:\n    steps:\n",
+            "      - { uses: actions/cache@v4 }\n",
+            "      - uses: actions/cache@v4 # real\n",
+            "      - run: |\n",
+            "          uses: actions/checkout@v4\n",
+            "      - uses: actions/checkout@v4\n",
+            "      - uses: actions/setup-node@v4\n",
+        ))
+        .unwrap();
+        assert_eq!(doc.references[0].line, None);
+        assert_eq!(doc.references[1].line, Some(5));
+        assert_eq!(doc.references[1].line_comment.as_deref(), Some("real"));
+        assert_eq!(doc.references[2].line, Some(8));
+        assert_eq!(doc.references[3].line, Some(9));
+    }
 }

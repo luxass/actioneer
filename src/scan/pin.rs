@@ -76,30 +76,17 @@ pub fn version_baseline(reference: &ActionReference) -> VersionBaseline {
     }
 }
 
-pub fn build_target_value(
+pub(super) fn target_comment<'a>(
+    pin: PinMode,
+    planned: &'a PlannedChange,
     reference: &ActionReference,
-    planned: &PlannedChange,
-    pin_mode: PinMode,
-) -> String {
-    let base = reference
-        .raw
-        .rsplit_once('@')
-        .map(|(prefix, _)| prefix)
-        .unwrap_or(reference.raw.as_str());
-    let pin = &planned.to_ref;
-
-    match pin_mode {
-        PinMode::Sha => match planned.to_comment.as_deref() {
-            Some(comment) => format!("{base}@{pin} # {comment}"),
-            None => format!("{base}@{pin}"),
-        },
-        PinMode::Tag => {
-            if reference.line_comment.is_some() {
-                format!("{base}@{pin} # {pin}")
-            } else {
-                format!("{base}@{pin}")
-            }
-        }
+) -> Option<&'a str> {
+    match pin {
+        PinMode::Sha => planned.to_comment.as_deref(),
+        PinMode::Tag => reference
+            .line_comment
+            .as_ref()
+            .map(|_| planned.to_ref.as_str()),
     }
 }
 
@@ -108,7 +95,8 @@ pub fn would_change(
     planned: &PlannedChange,
     config: &ActioneerConfig,
 ) -> bool {
-    build_target_value(reference, planned, config.pin) != reference.raw
+    reference.git_ref.as_deref() != Some(&planned.to_ref)
+        || reference.line_comment.as_deref() != target_comment(config.pin, planned, reference)
 }
 
 /// Pick the newest semver release on a major line (tag names only).

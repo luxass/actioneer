@@ -199,7 +199,7 @@ Other lookup errors produce `ResolutionFailed` on the affected references.
 
 For an incomplete scan, plain and JSON plans and `--dry-run` show known changes but exit with status 1.
 The CLI writes the first failure and the unresolved count to stderr.
-`--apply` refuses to write any files. The TUI still permits explicit selection.
+`--apply` refuses to write any files. The TUI shows the unresolved count and still permits explicit selection.
 Pressing `Enter` on an update applies the selected rows immediately. Apply failures also cause status 1.
 
 ## Deferred

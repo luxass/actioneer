@@ -42,16 +42,21 @@ pub fn plan_to_label(planned: &PlannedChange, pin_mode: PinMode) -> String {
 
 /// Truncate a display label for narrow columns, keeping the version when present.
 pub fn truncate_label(label: &str, max: usize) -> String {
-    if label.len() <= max {
+    if max == 0 {
+        return String::new();
+    }
+    if label.chars().count() <= max {
         return label.to_string();
     }
     if let Some(paren) = label.find(" (") {
         let version = &label[..paren];
-        if version.len() + 4 <= max {
+        if version.chars().count() + 4 <= max {
             return format!("{version} (…)");
         }
     }
-    format!("{}…", &label[..max.saturating_sub(1)])
+    let mut prefix: String = label.chars().take(max - 1).collect();
+    prefix.push('…');
+    prefix
 }
 
 fn short_pin(pin: &str) -> String {
@@ -113,6 +118,13 @@ mod tests {
                 level: "minor".into(),
             },
         }
+    }
+
+    #[test]
+    fn truncation_handles_multibyte_text_and_empty_columns() {
+        assert_eq!(truncate_label("发布版本", 0), "");
+        assert_eq!(truncate_label("发布版本", 3), "发布…");
+        assert_eq!(truncate_label("v4.2 (abcdef)", 8), "v4.2 (…)");
     }
 
     #[test]

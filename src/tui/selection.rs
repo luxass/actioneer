@@ -45,9 +45,14 @@ pub(super) fn from_report(report: &ScanReport, config: &ActioneerConfig) -> Vec<
 
     for (path, reference) in report.planned_changes() {
         let planned = reference.planned.as_ref().unwrap();
+        let source = &reference.resolved.located.reference;
+        let action = source
+            .raw
+            .split_once('@')
+            .map_or(source.raw.as_str(), |(name, _)| name);
         let item = SelectableItem {
-            line: reference.resolved.located.reference.line.unwrap_or(0),
-            action: reference.resolved.located.reference.raw.clone(),
+            line: source.line.unwrap_or(0),
+            action: action.to_owned(),
             from_label: plan_from_label(&reference.resolved, planned),
             to_label: plan_to_label(planned, config.pin),
             selected: false,
@@ -70,7 +75,7 @@ pub(super) fn from_report(report: &ScanReport, config: &ActioneerConfig) -> Vec<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use crate::engine::{ActionReference, CommentMatch, PinKind, ReferenceKind};
@@ -84,7 +89,7 @@ mod tests {
 
     use super::*;
 
-    fn sample_report() -> ScanReport {
+    pub(in crate::tui) fn sample_report() -> ScanReport {
         ScanReport {
             workflows: vec![WorkflowReport {
                 path: PathBuf::from(".github/workflows/ci.yml"),
@@ -150,6 +155,7 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].items.len(), 1);
         assert!(!groups[0].items[0].selected);
+        assert_eq!(groups[0].items[0].action, "actions/checkout");
         assert_eq!(groups[0].items[0].to_label, "v4.2.0");
     }
 

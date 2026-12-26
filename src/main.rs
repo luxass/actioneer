@@ -1,6 +1,8 @@
 //! Command-line entry point for actioneer.
 
-use std::{path::Path, path::PathBuf, process::ExitCode};
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use actioneer::cli::{Cli, Command};
 use actioneer::cmd;
@@ -52,6 +54,12 @@ fn run_update(cfg: &config::ActioneerConfig, workflow_paths: &[PathBuf]) -> Exit
 }
 
 fn run_tui_update(cfg: &config::ActioneerConfig, workflow_paths: &[PathBuf]) -> ExitCode {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!(
+            "error: interactive update requires a terminal. Use --mode plain or --mode json to print the plan."
+        );
+        return ExitCode::FAILURE;
+    }
     match tui::run_app(cfg.clone(), workflow_paths.to_vec()) {
         Ok(outcome) => {
             if let Some(error) = outcome.apply_error {

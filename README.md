@@ -42,6 +42,11 @@ actioneer audit .github/workflows/ci.yml
 actioneer update .github/workflows --mode plain
 ```
 
+In the terminal, press `↓` or `j` to move from a workflow heading to an update.
+Press `Space` to select it. Press `Enter` on an update to apply your selection immediately.
+Use `a` to select all, `n` to clear the selection, or `q` to quit without writing.
+See [Keyboard controls](docs/tui.md#interactive-selection) for navigation and resizing.
+
 Global options can appear before or after a subcommand:
 
 - `--pin sha|tag` chooses full-SHA pins with tag comments or tag pins.

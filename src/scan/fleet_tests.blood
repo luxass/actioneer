@@ -249,7 +249,8 @@ test "rate_limit_during_planning_stops_the_scan_instead_of_retrying_each_row" {
         routes[2].status = 429
         routes[2].body = "private"
         let error = fleet_scan(dir.path(), routes, Config {})?.error()?
-        assert error.contains("rate limit") && !error.contains("private")
+        // The temporary path itself can contain "private" on macOS.
+        assert error == "${dir.path()}/$FLEET_FIRST: GitHub API rate limit exceeded"
     }
 }
 

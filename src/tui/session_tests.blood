@@ -1,0 +1,111 @@
+namespace actioneer
+
+// Exercise the same raw-mode and alternate-screen transactions as select_updates.
+// Linux PTYs let us fail writes without changing the test runner's terminal.
+priv fn tui_pty_master() -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    // O_NOCTTY prevents acquiring a controlling terminal.
+    std.os.into_raw(std.os.open("/dev/ptmx", std.os.O_RDWR | std.os.O_NONBLOCK | 0x100, 0)?)
+}
+
+priv fn tui_pty_slave(master: i32, access: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(master, 0x40045431, mut value)? // TIOCSPTLCK: unlock
+    let _ = std.os.Libc.ioctl(master, 0x80045430, mut value)? // TIOCGPTN: slave number
+    let number = value.load_u32_le(0)
+    std.os.into_raw(std.os.open("/dev/pts/$number", access | 0x100, 0)?)
+}
+
+priv fn tui_termios(fd: i32) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(fd, 0x5401, mut value)? // TCGETS
+    let bytes: Vec<u8> = []
+    for byte in value.bytes { bytes.push(byte) }
+    bytes
+}
+
+priv fn tui_pty_output(master: i32) -> str needs { std.os.Libc } fails { std.Malformed } {
+    let buf: [u8; 1024] = [0; 1024]
+    let output = std.bytes.Bytes.new()
+    loop {
+        let n = std.os.Libc.read(master, mut buf) ?? 0
+        if n == 0 { break }
+        output.push_bytes(buf[0..n.to_u64()])
+    }
+    output.to_str()?
+}
+
+@target(os: "linux")
+test "alternate_screen_setup_failure_restores_raw_mode" {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let master = tui_pty_master()?
+        defer std.os.close_quiet(std.os.from_raw(master))
+        let input = tui_pty_slave(master, std.os.O_RDWR)?
+        defer std.os.close_quiet(std.os.from_raw(input))
+        // A read-only TTY passes isatty but rejects the first write (enter alternate).
+        let output = tui_pty_slave(master, std.os.O_RDONLY)?
+        defer std.os.close_quiet(std.os.from_raw(output))
+        let before = tui_termios(input)?
+        let host = tui_open_terminal(input, output)
+        let active = host.is_tty()
+        let restored = try tui_termios(input)
+        let status = terminal.Host.close(move host)
+        assert !active
+        assert restored is .Ok(settings) && settings == before
+        assert status == std.os.EBADF
+        assert tui_termios(input)? == before
+        assert std.os.term_exit_owns_out_fd(output) == 0
+    }
+}
+
+@target(os: "linux")
+test "explicit_restore_is_not_repeated_on_drop" {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let master = tui_pty_master()?
+        defer std.os.close_quiet(std.os.from_raw(master))
+        let slave = tui_pty_slave(master, std.os.O_RDWR)?
+        defer std.os.close_quiet(std.os.from_raw(slave))
+        let before = tui_termios(slave)?
+        let host = tui_open_terminal(slave, slave)
+        let active = host.is_tty()
+        let raw = try tui_termios(slave)
+        let result = tui_restore_terminal(move host, .Ok([0]))
+        assert active
+        assert raw is .Ok(settings) && settings != before
+        assert result is .Ok(indices) && indices == [0]
+        assert tui_termios(slave)? == before
+        // Host.close consumes the linear host. The exit fallback must have nothing left to undo.
+        assert std.os.term_exit_owns_out_fd(slave) == 0
+        assert std.os.term_exit_finish_for(slave, 1) == 0
+        let wire = tui_pty_output(master)?
+        assert wire.starts_with("\x1b[?1049h") && wire.ends_with("\x1b[?1049l")
+        assert wire.split("\x1b[?1049h").len() == 2
+        assert wire.split("\x1b[?1049l").len() == 2
+    }
+}
+
+@target(os: "linux")
+test "restore_attempts_raw_cleanup_after_alternate_screen_error" {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let master = tui_pty_master()?
+        defer std.os.close_quiet(std.os.from_raw(master))
+        let input = tui_pty_slave(master, std.os.O_RDWR)?
+        defer std.os.close_quiet(std.os.from_raw(input))
+        let peer = tui_pty_master()?
+        let output = tui_pty_slave(peer, std.os.O_RDWR)?
+        defer std.os.close_quiet(std.os.from_raw(output))
+        let before = tui_termios(input)?
+        let host = tui_open_terminal(input, output)
+        let active = host.is_tty()
+        let raw = try tui_termios(input)
+        let entered = try tui_pty_output(peer)
+        // Hang up only the output PTY: leaving the alternate screen now fails with EIO.
+        std.os.close_quiet(std.os.from_raw(peer))
+        let result = tui_restore_terminal(move host, .Ok([0]))
+        assert active
+        assert entered is .Ok(wire) && wire.starts_with("\x1b[?1049h")
+        assert raw is .Ok(settings) && settings != before
+        assert result is .Err(message) && message == "Terminal I/O error: ${std.os.EIO}"
+        assert tui_termios(input)? == before
+        assert std.os.term_exit_owns_out_fd(output) == 0
+    }
+}

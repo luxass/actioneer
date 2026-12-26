@@ -1,0 +1,282 @@
+namespace actioneer
+
+// tests/config.rs
+priv fn write_github_config(root: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/.github")?
+    std.sys.write_text("$root/.github/actioneer.toml", content)?
+}
+
+test "defaults_when_no_config_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.pin == .Sha
+        assert cfg.update == .Minor
+        assert !cfg.skip_branches
+        assert cfg.min_release_age.is_none()
+        assert !cfg.offline
+        assert !cfg.no_cache
+        assert cfg.mode.is_none()
+    }
+}
+
+test "find_config_returns_none_for_empty_dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        assert cli_find_config(dir.path()).value()?.is_none()
+    }
+}
+
+test "find_config_not_found_outside_github" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        std.sys.write_text("${dir.path()}/actioneer.toml", "")?
+        assert cli_find_config(dir.path()).value()?.is_none()
+    }
+}
+
+test "find_config_returns_path_when_exists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "")?
+        let found = cli_find_config(dir.path()).value()?
+        assert found.is_some()
+        assert (found ?? "").ends_with(".github/actioneer.toml")
+    }
+}
+
+test "load_config_all_fields" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "\npin = \"sha\"\nupdate = \"major\"\nskip_branches = true\nmin-release-age = \"7d\"\n")?
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.pin == .Sha
+        assert cfg.update == .Major
+        assert cfg.skip_branches
+        let age = cfg.min_release_age.get()?
+        assert age.amount == 7
+        assert age.unit == "d"
+    }
+}
+
+test "load_config_partial_falls_back_to_defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "pin = \"tag\"")?
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.pin == .Tag
+        assert cfg.update == .Minor
+        assert !cfg.skip_branches
+    }
+}
+
+test "load_config_empty_file_uses_defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "")?
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.pin == .Sha
+        assert cfg.update == .Minor
+    }
+}
+
+test "load_config_unknown_key_is_error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "unknown_key = \"value\"")?
+        assert cli_load_config_file("${dir.path()}/.github/actioneer.toml").is_err()
+    }
+}
+
+test "parse_duration_days" {
+    let d = cli_duration("30d").value()?
+    assert d.amount == 30
+    assert d.unit == "d"
+}
+
+test "parse_duration_hours" {
+    let d = cli_duration("4h").value()?
+    assert d.amount == 4
+    assert d.unit == "h"
+}
+
+test "parse_duration_minutes" {
+    let d = cli_duration("10m").value()?
+    assert d.amount == 10
+    assert d.unit == "m"
+}
+
+test "parse_duration_display_roundtrip" {
+    let original = "42h"
+    let d = cli_duration(original).value()?
+    assert cli_display_duration(d) == original
+}
+
+test "parse_duration_error_unknown_unit" {
+    assert cli_duration("10x").is_err()
+}
+
+test "parse_duration_error_empty" {
+    assert cli_duration("").is_err()
+}
+
+test "parse_duration_error_no_number" {
+    assert cli_duration("d").is_err()
+}
+
+test "parse_pin_mode_valid" {
+    let cfg = Config { pin: .Tag }
+    cli_setting(mut cfg, toml.Entry { key: "pin", value: .Str("sha") }).value()?
+    assert cfg.pin == .Sha
+    cli_setting(mut cfg, toml.Entry { key: "pin", value: .Str("tag") }).value()?
+    assert cfg.pin == .Tag
+}
+
+test "parse_pin_mode_invalid" {
+    let cfg = Config {}
+    assert cli_setting(mut cfg, toml.Entry { key: "pin", value: .Str("commit") }).is_err()
+}
+
+test "parse_update_level_valid" {
+    let cfg = Config {}
+    cli_setting(mut cfg, toml.Entry { key: "update", value: .Str("major") }).value()?
+    assert cfg.update == .Major
+    cli_setting(mut cfg, toml.Entry { key: "update", value: .Str("minor") }).value()?
+    assert cfg.update == .Minor
+    cli_setting(mut cfg, toml.Entry { key: "update", value: .Str("patch") }).value()?
+    assert cfg.update == .Patch
+}
+
+test "parse_update_level_invalid" {
+    let cfg = Config {}
+    assert cli_setting(mut cfg, toml.Entry { key: "update", value: .Str("breaking") }).is_err()
+}
+
+test "apply_overrides_all_fields" {
+    let cfg = Config {}
+    let args = cli_parse_args(["--pin", "tag", "--update", "patch", "--skip-branches=true", "--min-release-age", "5h"]).value()?
+    cli_apply_overrides(mut cfg, args.overrides).value()?
+    assert cfg.pin == .Tag
+    assert cfg.update == .Patch
+    assert cfg.skip_branches
+    assert cfg.min_release_age.get()?.amount == 5
+}
+
+test "apply_overrides_partial_leaves_rest_unchanged" {
+    let cfg = Config {}
+    let args = cli_parse_args(["--pin", "tag"]).value()?
+    cli_apply_overrides(mut cfg, args.overrides).value()?
+    assert cfg.pin == .Tag
+    assert cfg.update == .Minor
+    assert !cfg.skip_branches
+    assert cfg.min_release_age.is_none()
+}
+
+test "cli_overrides_file_config" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "pin = \"sha\"")?
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.pin == .Sha
+        let args = cli_parse_args(["--pin", "tag"]).value()?
+        cli_apply_overrides(mut cfg, args.overrides).value()?
+        assert cfg.pin == .Tag
+    }
+}
+
+test "load_config_new_fields" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "\noffline = true\nno_cache = false\nmode = \"plain\"\n")?
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.offline
+        assert !cfg.no_cache
+        assert cfg.mode == .Some(.Plain)
+    }
+}
+
+test "load_config_mode_json" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "mode = \"json\"")?
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.mode == .Some(.Json)
+    }
+}
+
+test "load_config_mode_defaults_to_none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "")?
+        let cfg = cli_load_config(dir.path()).value()?
+        assert cfg.mode.is_none()
+    }
+}
+
+test "validate_ok_when_neither_flag_set" {
+    assert cli_validate_config(Config {}).is_ok()
+}
+
+test "validate_ok_offline_only" {
+    assert cli_validate_config(Config { offline: true }).is_ok()
+}
+
+test "validate_ok_no_cache_only" {
+    assert cli_validate_config(Config { no_cache: true }).is_ok()
+}
+
+test "validate_err_offline_and_no_cache" {
+    let cfg = Config { offline: true, no_cache: true }
+    let msg = cli_validate_config(cfg).error()?
+    assert msg.contains("offline") && msg.contains("no_cache")
+}
+
+test "validate_conflict_set_by_cli_override" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        write_github_config(dir.path(), "offline = true")?
+        let cfg = cli_load_config(dir.path()).value()?
+        let args = cli_parse_args(["--no-cache=true"]).value()?
+        cli_apply_overrides(mut cfg, args.overrides).value()?
+        assert cli_validate_config(cfg).is_err()
+    }
+}
+
+test "apply_overrides_new_fields" {
+    let cfg = Config {}
+    let args = cli_parse_args(["--offline=true", "--no-cache=false", "--mode", "json"]).value()?
+    cli_apply_overrides(mut cfg, args.overrides).value()?
+    assert cfg.offline
+    assert !cfg.no_cache
+    assert cfg.mode == .Some(.Json)
+}
+
+test "parse_output_mode_valid" {
+    assert cli_output_mode("plain").value()? is .Plain
+    assert cli_output_mode("json").value()? is .Json
+}
+
+test "parse_output_mode_invalid" {
+    assert cli_output_mode("fancy").is_err()
+    assert cli_output_mode("tui").is_err()
+}
+
+test "output_mode_display_roundtrip" {
+    for mode in [CliOutputMode.Plain, CliOutputMode.Json] {
+        let text = cli_display_output_mode(mode)
+        assert cli_output_mode(text).value()? == mode
+    }
+}

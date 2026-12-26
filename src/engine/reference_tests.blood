@@ -1,0 +1,88 @@
+namespace actioneer
+
+// src/engine/reference.rs
+test "classify_full_sha" {
+    assert engine_pin_kind("a81bbbf8298c0fa03ea29cdc473d45769f953675") == .FullSha
+}
+
+test "classify_short_sha" {
+    assert engine_pin_kind("abc1234") == .ShortSha
+    assert engine_pin_kind("abc1234def5678a") == .ShortSha
+}
+
+test "classify_tag_v_prefix" {
+    assert engine_pin_kind("v4") == .Tag
+    assert engine_pin_kind("v1.2.3") == .Tag
+    assert engine_pin_kind("v2.0.0-rc1") == .Tag
+}
+
+test "classify_branch" {
+    assert engine_pin_kind("main") == .Branch
+    assert engine_pin_kind("master") == .Branch
+    assert engine_pin_kind("feature/my-feature") == .Branch
+    assert engine_pin_kind("HEAD") == .Branch
+}
+
+test "parse_standard_action_tag" {
+    let p = engine_reference("actions/checkout@v4", "", .None)
+    assert p.kind == .Action
+    assert p.pin_kind == .Tag
+    assert p.owner == .Some("actions")
+    assert p.repo == .Some("checkout")
+    assert p.git_ref == .Some("v4")
+    assert p.subpath.is_none()
+}
+
+test "parse_action_full_sha" {
+    let p = engine_reference("actions/checkout@a81bbbf8298c0fa03ea29cdc473d45769f953675", "", .None)
+    assert p.pin_kind == .FullSha
+    assert p.git_ref == .Some("a81bbbf8298c0fa03ea29cdc473d45769f953675")
+}
+
+test "parse_nested_action" {
+    let p = engine_reference("actions/aws-actions/amazon-ecr-login@v2", "", .None)
+    assert p.kind == .Action
+    assert p.owner == .Some("actions")
+    assert p.repo == .Some("aws-actions")
+    assert p.subpath == .Some("amazon-ecr-login")
+    assert p.git_ref == .Some("v2")
+}
+
+test "parse_local_action" {
+    let p = engine_reference("./my-local-action", "", .None)
+    assert p.kind == .LocalAction
+    assert p.pin_kind == .Unpinned
+    assert p.owner.is_none()
+    assert p.repo.is_none()
+    assert p.subpath == .Some("./my-local-action")
+}
+
+test "parse_local_reusable_workflow" {
+    let p = engine_reference("./.github/workflows/deploy.yml", "", .None)
+    assert p.kind == .ReusableWorkflow
+    assert p.pin_kind == .Unpinned
+}
+
+test "parse_local_reusable_workflow_with_ref" {
+    let p = engine_reference("./.github/workflows/deploy.yml@main", "", .None)
+    assert p.kind == .ReusableWorkflow
+    assert p.pin_kind == .Branch
+    assert p.git_ref == .Some("main")
+}
+
+test "parse_remote_reusable_workflow" {
+    let p = engine_reference("octo-org/octo-repo/.github/workflows/workflow.yml@v1", "", .None)
+    assert p.kind == .ReusableWorkflow
+    assert p.owner == .Some("octo-org")
+    assert p.repo == .Some("octo-repo")
+    assert p.subpath == .Some(".github/workflows/workflow.yml")
+    assert p.pin_kind == .Tag
+}
+
+test "parse_docker_image" {
+    let p = engine_reference("docker://alpine:3.14", "", .None)
+    assert p.kind == .Docker
+    assert p.pin_kind == .Unpinned
+    assert p.subpath == .Some("alpine:3.14")
+    assert p.git_ref.is_none()
+}

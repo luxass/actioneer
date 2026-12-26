@@ -1,0 +1,376 @@
+namespace actioneer
+
+// tests/engine.rs
+priv struct FixtureParseError { message: str }
+
+priv fn engine_fixture(name: str) -> Workflow needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, FixtureParseError } {
+    let source = std.sys.Fs.read_text("testdata/workflows/$name")?
+    match parse_workflow(source) {
+        .Ok(doc) => doc,
+        .Err(message) => fail FixtureParseError { message: message },
+    }
+}
+
+priv fn fixture_reference(name: str, raw: str) -> ActionReference needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, FixtureParseError, NotFound } {
+    let doc = engine_fixture(name)?
+    for reference in doc.references {
+        if reference.raw == raw { return reference.clone() }
+    }
+    fail std.NotFound {}
+}
+
+test "basic_document_name" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    assert doc.name == .Some("CI")
+}
+
+test "basic_reference_count" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    assert doc.references.len() == 4
+}
+
+test "basic_first_ref_metadata" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    let r = doc.references[0]
+    assert r.raw == "actions/checkout@v4"
+    assert r.kind == .Action
+    assert r.pin_kind == .Tag
+    assert r.owner == .Some("actions")
+    assert r.repo == .Some("checkout")
+    assert r.git_ref == .Some("v4")
+    assert r.subpath.is_none()
+    assert r.step_name == .Some("Checkout")
+    assert r.job_id == "build"
+    assert r.job_name == .Some("Build and test")
+    assert r.step_index == .Some(0)
+}
+
+test "basic_run_step_not_included" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    for r in doc.references { assert !r.raw.is_empty() }
+}
+
+test "basic_step_indices" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    let build = doc.references.filter { r => r.job_id == "build" }
+    assert build[0].step_index == .Some(0)
+    assert build[1].step_index == .Some(1)
+}
+
+test "basic_step_without_name" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    let lint = doc.references.filter { r => r.job_id == "lint" }
+    assert lint[0].step_name.is_none()
+}
+
+test "basic_job_without_name" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    let lint = doc.references.filter { r => r.job_id == "lint" }
+    assert lint[0].job_name.is_none()
+}
+
+test "basic_line_numbers_assigned" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    for r in doc.references { assert r.line.is_some() }
+}
+
+test "basic_document_order" {
+    let doc = provide { std.sys.Host } { engine_fixture("basic.yml")? }
+    assert doc.references.len() == 4
+    assert doc.references[0].raw == "actions/checkout@v4"
+    assert doc.references[1].raw == "actions/setup-node@v4"
+    assert doc.references[2].raw == "actions/checkout@v4"
+    assert doc.references[3].raw == "actions/setup-node@v3"
+}
+
+test "no_name_document" {
+    let doc = provide { std.sys.Host } { engine_fixture("no_name.yml")? }
+    assert doc.name.is_none()
+    assert doc.references.len() == 1
+}
+
+test "pinned_full_sha" {
+    let r = provide { std.sys.Host } {
+        fixture_reference("pinned.yml", "actions/checkout@a81bbbf8298c0fa03ea29cdc473d45769f953675")?
+    }
+    assert r.pin_kind == .FullSha
+    assert r.git_ref == .Some("a81bbbf8298c0fa03ea29cdc473d45769f953675")
+}
+
+test "pinned_short_sha" {
+    let doc = provide { std.sys.Host } { engine_fixture("pinned.yml")? }
+    let refs = doc.references.filter { r => r.raw.contains("1bd1e32") }
+    assert refs[0].pin_kind == .ShortSha
+}
+
+test "pinned_tag" {
+    let r = provide { std.sys.Host } { fixture_reference("pinned.yml", "actions/setup-python@v5")? }
+    assert r.pin_kind == .Tag
+}
+
+test "pinned_branch" {
+    let r = provide { std.sys.Host } { fixture_reference("pinned.yml", "some-org/some-action@main")? }
+    assert r.pin_kind == .Branch
+}
+
+test "advanced_job_level_reusable_workflow" {
+    let doc = provide { std.sys.Host } { engine_fixture("advanced.yml")? }
+    let refs = doc.references.filter { r => r.job_id == "reusable-job" }
+    let r = refs[0]
+    assert r.raw == "octo-org/octo-repo/.github/workflows/workflow.yml@v1"
+    assert r.kind == .ReusableWorkflow
+    assert r.pin_kind == .Tag
+    assert r.owner == .Some("octo-org")
+    assert r.repo == .Some("octo-repo")
+    assert r.subpath == .Some(".github/workflows/workflow.yml")
+    assert r.step_index.is_none()
+    assert r.step_name.is_none()
+}
+
+test "advanced_local_reusable_workflow_job_level" {
+    let doc = provide { std.sys.Host } { engine_fixture("advanced.yml")? }
+    let refs = doc.references.filter { r => r.job_id == "local-reusable" }
+    let r = refs[0]
+    assert r.kind == .ReusableWorkflow
+    assert r.pin_kind == .Unpinned
+    assert r.owner.is_none()
+    assert r.repo.is_none()
+    assert r.subpath == .Some("./.github/workflows/deploy.yml")
+}
+
+test "advanced_docker_image" {
+    let r = provide { std.sys.Host } { fixture_reference("advanced.yml", "docker://alpine:3.14")? }
+    assert r.kind == .Docker
+    assert r.pin_kind == .Unpinned
+    assert r.subpath == .Some("alpine:3.14")
+    assert r.git_ref.is_none()
+    assert r.owner.is_none()
+}
+
+test "advanced_local_action" {
+    let r = provide { std.sys.Host } { fixture_reference("advanced.yml", "./my-local-action")? }
+    assert r.kind == .LocalAction
+    assert r.pin_kind == .Unpinned
+    assert r.owner.is_none()
+    assert r.repo.is_none()
+    assert r.subpath == .Some("./my-local-action")
+}
+
+test "advanced_nested_subpath_action" {
+    let r = provide { std.sys.Host } { fixture_reference("advanced.yml", "actions/aws-actions/amazon-ecr-login@v2")? }
+    assert r.kind == .Action
+    assert r.owner == .Some("actions")
+    assert r.repo == .Some("aws-actions")
+    assert r.subpath == .Some("amazon-ecr-login")
+    assert r.pin_kind == .Tag
+}
+
+test "empty_jobs_returns_empty_references" {
+    let source = "name: Empty\non: push\njobs: {}\n"
+    let .Ok(doc) = parse_workflow(source) else { assert false; return }
+    assert doc.references.is_empty()
+}
+
+test "job_with_only_run_steps_no_references" {
+    let source = "name: Run only\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hello\n      - run: cargo test\n"
+    let .Ok(doc) = parse_workflow(source) else { assert false; return }
+    assert doc.references.is_empty()
+}
+
+test "invalid_yaml_returns_error" {
+    assert parse_workflow(": bad: yaml: ][").is_err()
+}
+
+test "pin_kind_display" {
+    assert display_pin_kind(.FullSha) == "full-sha"
+    assert display_pin_kind(.ShortSha) == "short-sha"
+    assert display_pin_kind(.Tag) == "tag"
+    assert display_pin_kind(.Branch) == "branch"
+    assert display_pin_kind(.Unpinned) == "unpinned"
+}
+
+test "reference_kind_display" {
+    assert display_reference_kind(.Action) == "action"
+    assert display_reference_kind(.LocalAction) == "local"
+    assert display_reference_kind(.Docker) == "docker"
+    assert display_reference_kind(.ReusableWorkflow) == "reusable-workflow"
+}
+
+priv fn single_step_workflow(job: str, uses: str) -> Result<Workflow, str> {
+    parse_workflow("on: push\njobs:\n  $job:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: $uses\n")
+}
+
+test "single_step_line_number" {
+    let .Ok(doc) = single_step_workflow("test", "actions/checkout@v4") else { assert false; return }
+    assert doc.references.len() == 1
+    assert doc.references[0].line == .Some(6)
+}
+
+test "comment_extracted_from_uses_line" {
+    let uses = "actions/checkout@a81bbbf8298c0fa03ea29cdc473d45769f953675 # v4.2.0"
+    let .Ok(doc) = single_step_workflow("build", uses) else { assert false; return }
+    assert doc.references.len() == 1
+    assert doc.references[0].line_comment == .Some("v4.2.0")
+}
+
+test "comment_none_when_absent" {
+    let .Ok(doc) = single_step_workflow("build", "actions/checkout@v4") else { assert false; return }
+    assert doc.references[0].line_comment.is_none()
+}
+
+test "comment_none_for_empty_hash" {
+    let .Ok(doc) = single_step_workflow("build", "actions/checkout@v4 #") else { assert false; return }
+    assert doc.references[0].line_comment.is_none()
+}
+
+test "comment_and_line_both_assigned" {
+    let .Ok(doc) = single_step_workflow("build", "actions/checkout@v4 # v4") else { assert false; return }
+    let r = doc.references[0]
+    assert r.line.is_some()
+    assert r.line_comment == .Some("v4")
+}
+
+test "comment_uses_line_also_sets_correct_line_number" {
+    let .Ok(doc) = single_step_workflow("build", "actions/checkout@v4 # v4.2.0") else { assert false; return }
+    assert doc.references[0].line == .Some(6)
+}
+
+test "comments_fixture_reference_count" {
+    let doc = provide { std.sys.Host } { engine_fixture("comments.yml")? }
+    assert doc.references.len() == 6
+}
+
+test "comments_fixture_sha_pin_with_tag_comment" {
+    let r = provide { std.sys.Host } {
+        fixture_reference("comments.yml", "actions/checkout@a81bbbf8298c0fa03ea29cdc473d45769f953675")?
+    }
+    assert r.pin_kind == .FullSha
+    assert r.line_comment == .Some("v4.2.0")
+}
+
+test "comments_fixture_tag_pin_with_matching_comment" {
+    let r = provide { std.sys.Host } { fixture_reference("comments.yml", "actions/setup-node@v4")? }
+    assert r.pin_kind == .Tag
+    assert r.line_comment == .Some("v4")
+}
+
+test "comments_fixture_tag_pin_with_mismatched_comment" {
+    let r = provide { std.sys.Host } { fixture_reference("comments.yml", "actions/setup-python@v5")? }
+    assert r.line_comment == .Some("v4")
+}
+
+test "comments_fixture_sha_pin_with_sha_comment" {
+    let r = provide { std.sys.Host } {
+        fixture_reference("comments.yml", "actions/cache@3624ceb22c1c005a02ab054990a4879e89888bcd")?
+    }
+    assert r.line_comment == .Some("3624ceb22c1c005a02ab054990a4879e89888bcd")
+}
+
+test "comments_fixture_no_comment" {
+    let r = provide { std.sys.Host } { fixture_reference("comments.yml", "actions/upload-artifact@v4")? }
+    assert r.line_comment.is_none()
+}
+
+test "comments_fixture_empty_hash_is_none" {
+    let r = provide { std.sys.Host } { fixture_reference("comments.yml", "actions/download-artifact@v4")? }
+    assert r.line_comment.is_none()
+}
+
+test "comments_fixture_all_line_numbers_assigned" {
+    let doc = provide { std.sys.Host } { engine_fixture("comments.yml")? }
+    for r in doc.references { assert r.line.is_some() }
+}
+
+priv fn comment_test_reference(raw: str, git_ref: str, pin_kind: PinKind, comment: Option<str>) -> ActionReference {
+    ActionReference {
+        raw: raw.clone(), kind: .Action, pin_kind,
+        owner: .Some("actions"), repo: .Some("checkout"), git_ref: .Some(git_ref.clone()),
+        job_id: "build", step_index: .Some(0), line: .Some(1), line_comment: comment.clone(),
+    }
+}
+
+test "comment_match_no_comment" {
+    let r = comment_test_reference("actions/checkout@v4", "v4", .Tag, .None)
+    let result = scan_comment_match(r)
+    assert result == .NoComment
+}
+
+test "comment_match_tag_exact_match" {
+    let r = comment_test_reference("actions/checkout@v4", "v4", .Tag, .Some("v4"))
+    let result = scan_comment_match(r)
+    assert result == .Match
+}
+
+test "comment_match_tag_with_version_string" {
+    let r = comment_test_reference("actions/checkout@v4.2.0", "v4.2.0", .Tag, .Some("v4.2.0"))
+    let result = scan_comment_match(r)
+    assert result == .Match
+}
+
+test "comment_match_tag_mismatch" {
+    let r = comment_test_reference("actions/setup-python@v5", "v5", .Tag, .Some("v4"))
+    let result = scan_comment_match(r)
+    assert result == .Mismatch { comment: "v4", expected: "v5" }
+}
+
+test "comment_match_full_sha_tag_comment_defers_to_audit" {
+    let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let r = comment_test_reference("actions/checkout@$sha", sha, .FullSha, .Some("v4.2.0"))
+    let result = scan_comment_match(r)
+    assert result == .Match
+}
+
+test "comment_match_full_sha_sha_comment_is_match" {
+    let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let r = comment_test_reference("actions/checkout@$sha", sha, .FullSha, .Some(sha.clone()))
+    let result = scan_comment_match(r)
+    assert result == .Match
+}
+
+test "comment_match_sha_embedded_in_comment_text" {
+    let sha = "3624ceb22c1c005a02ab054990a4879e89888bcd"
+    let r = comment_test_reference("actions/cache@$sha", sha, .FullSha, .Some("pinned to $sha by renovate"))
+    let result = scan_comment_match(r)
+    assert result == .Match
+}
+
+test "comment_match_no_git_ref_is_mismatch" {
+    let r = ActionReference {
+        raw: "./my-action", kind: .LocalAction, pin_kind: .Unpinned, subpath: .Some("./my-action"),
+        job_id: "build", step_index: .Some(0), line: .Some(5), line_comment: .Some("some comment"),
+    }
+    let result = scan_comment_match(r)
+    assert result == .Mismatch { comment: "some comment", expected: "" }
+}
+
+test "audit_tier_action_is_primary" {
+    assert audit_tier(.Action) == .Primary
+}
+
+test "audit_tier_reusable_workflow_is_primary" {
+    assert audit_tier(.ReusableWorkflow) == .Primary
+}
+
+test "audit_tier_docker_is_secondary" {
+    assert audit_tier(.Docker) == .Secondary
+}
+
+test "audit_tier_local_action_is_secondary" {
+    assert audit_tier(.LocalAction) == .Secondary
+}
+
+test "is_updatable_action_true" {
+    assert is_updatable(.Action)
+}
+
+test "is_updatable_reusable_workflow_false" {
+    assert !is_updatable(.ReusableWorkflow)
+}
+
+test "is_updatable_docker_false" {
+    assert !is_updatable(.Docker)
+}
+
+test "is_updatable_local_action_false" {
+    assert !is_updatable(.LocalAction)
+}

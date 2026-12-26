@@ -1,0 +1,79 @@
+namespace actioneer
+
+// tests/apply.rs. Use the same seven-line workflow and plan as the Rust tests.
+priv fn checkout_workflow(pin: str) -> str {
+    "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@$pin\n"
+}
+
+priv fn checkout_bump(scanned: str, plan: Plan, config: Config) -> ApplyReport needs { std.sys.Fs, std.r#test.Asserts } {
+    let path = ".github/workflows/ci.yml"
+    let document = parse_workflow(scanned)
+    assert document.is_ok()
+    let .Ok(workflow) = document else { return ApplyReport { dry_run: config.dry_run } }
+    assert workflow.references.len() == 1
+    let row = update_row(path, workflow.references[0], plan, config)
+    assert row.reference.line == .Some(7)
+    apply_updates([row], [0], config)
+}
+
+priv fn checkout_tag_plan() -> Plan {
+    Plan {
+        from_ref: "v4.1.0", to_ref: "v4.2.0", from_version: .Some("v4.1.0"),
+        to_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", to_comment: .None,
+        reason: .SemverBump { level: .Minor }
+    }
+}
+
+priv fn write_checkout_workflow(content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".github/workflows")?
+    std.sys.write_text(".github/workflows/ci.yml", content)?
+}
+
+test "apply_tag_bump_rewrites_uses_line" {
+    provide { std.sys.MemFs } {
+        let source = checkout_workflow("v4.1.0")
+        write_checkout_workflow(source)?
+        let report = checkout_bump(source, checkout_tag_plan(), Config { pin: .Tag })
+        assert report.applied.len() == 1
+        assert report.failures.is_empty()
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == checkout_workflow("v4.2.0")
+    }
+}
+
+test "apply_sha_bump_updates_comment" {
+    provide { std.sys.MemFs } {
+        let old_sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        let new_sha = "df4cb1c069e1874edd31b4311f1884172cec0e10"
+        let source = checkout_workflow("$old_sha # v4.2.0")
+        write_checkout_workflow(source)?
+        let plan = Plan {
+            from_ref: old_sha, to_ref: new_sha.clone(), from_version: .Some("v4.2.0"),
+            to_sha: new_sha.clone(), to_comment: .Some("v4.3.0"), reason: .SemverBump { level: .Minor }
+        }
+        let report = checkout_bump(source, plan, Config {})
+        assert report.applied.len() == 1
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == checkout_workflow("$new_sha # v4.3.0")
+    }
+}
+
+test "apply_dry_run_does_not_write" {
+    provide { std.sys.MemFs } {
+        let source = checkout_workflow("v4.1.0")
+        write_checkout_workflow(source)?
+        let report = checkout_bump(source, checkout_tag_plan(), Config { pin: .Tag, dry_run: true })
+        assert report.applied.len() == 1
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == source
+    }
+}
+
+test "apply_fails_when_line_changed_since_scan" {
+    provide { std.sys.MemFs } {
+        let scanned = checkout_workflow("v4.1.0")
+        let changed = checkout_workflow("v9.9.9")
+        write_checkout_workflow(changed)?
+        let report = checkout_bump(scanned, checkout_tag_plan(), Config { pin: .Tag })
+        assert report.applied.is_empty()
+        assert report.failures.len() == 1
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == changed
+    }
+}

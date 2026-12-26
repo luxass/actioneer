@@ -1,0 +1,26 @@
+namespace actioneer
+
+// tests/cli_paths.rs. Blood's argument vector excludes the executable name.
+test "parses_positional_workflow_path" {
+    let cli = cli_parse_args(["testdata/workflows/advanced.yml"]).value()?
+    assert cli.paths == ["testdata/workflows/advanced.yml"]
+    assert cli.command.is_empty()
+}
+
+test "parses_subcommand_with_workflow_path" {
+    let cli = cli_parse_args(["audit", "testdata/workflows"]).value()?
+    assert cli.paths == ["testdata/workflows"]
+    assert cli.command == "audit"
+}
+
+test "parses_global_flags_before_path" {
+    let cli = cli_parse_args(["--pin", "sha", "testdata/workflows/advanced.yml"]).value()?
+    let cfg = Config { pin: .Tag }
+    cli_apply_overrides(mut cfg, cli.overrides).value()?
+    assert cfg.pin == .Sha
+    assert cli.paths == ["testdata/workflows/advanced.yml"]
+}
+
+test "default_has_no_paths" {
+    assert cli_parse_args([]).value()?.paths.is_empty()
+}

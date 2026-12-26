@@ -1,0 +1,23 @@
+namespace actioneer
+
+// src/github/mod.rs
+test "resolve_github_token_reads_env" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "ghp_from_env")
+        assert github_token() == "ghp_from_env"
+    }
+}
+
+test "resolve_github_token_trims_env" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "  ghp_trimmed  \n")
+        assert github_token() == "ghp_trimmed"
+    }
+}
+
+test "resolve_github_token_ignores_empty_env" {
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "   ")
+        assert github_token() != "   "
+    }
+}

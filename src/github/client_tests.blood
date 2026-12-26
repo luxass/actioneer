@@ -1,0 +1,115 @@
+namespace actioneer
+
+test "GitHub offline full SHA and cache miss" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let config = Config { offline: true }
+        let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        let result = resolve_ref(config, "actions", "checkout", sha)
+        assert result.ok().map { move item => item.ref_kind } == .Some(.Sha)
+        let missing = resolve_ref(config, "actions", "checkout", "v4")
+        assert missing.err() == .Some("offline mode: no cached response available")
+        assert (try github_list_releases(config, "actions", "checkout")).is_err()
+    }
+}
+
+test "GitHub cache directory uses override then XDG then HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/test")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/xdg")
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/custom")
+        let config = Config {}
+        assert github_cache_path(config, "a", "b", "x")? == .Some("/custom/github/a/b/x")
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "")
+        assert github_cache_path(config, "a", "b", "x")? == .Some("/xdg/actioneer/github/a/b/x")
+        std.sys.Env.Test.unset("XDG_CACHE_HOME")
+        assert github_cache_path(config, "a", "b", "x")? == .Some("/home/test/.cache/actioneer/github/a/b/x")
+        assert github_cache_path(Config { no_cache: true }, "a", "b", "x")?.is_none()
+    }
+}
+
+test "GitHub offline reads Rust tag metadata and slash-encoded branch cache" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/cache")
+        let config = Config { offline: true }
+        let refs = "/cache/github/actions/checkout/refs"
+        std.sys.Fs.make_dir_all("$refs/tags")?
+        std.sys.write_text("$refs/tags/v4.json", """
+            {"sha":"a81bbbf8298c0fa03ea29cdc473d45769f953675",
+             "ref_kind":"tag", "published_at":"2023-10-16T17:17:35Z", "fetched_at":1697480255}
+            """)?
+        let tag = resolve_ref(config, "actions", "checkout", "v4")
+        assert tag.is_ok()
+        if tag is .Ok(value) {
+            assert value.ref_kind == .Tag
+            assert value.published_at == .Some("2023-10-16T17:17:35Z")
+        }
+        let branch = GithubCachedRef {
+            sha: "deadbeefdeadbeefdeadbeefdeadbeef12345678", ref_kind: "branch", fetched_at: 11,
+        }
+        github_write_cache("$refs/heads/feature%2Ffoo.json", branch)?
+        let result = resolve_ref(config, "actions", "checkout", "feature/foo")
+        assert result.ok().map { move item => item.ref_kind } == .Some(.Branch)
+        std.sys.write_text("$refs/tags/v4.json", "broken")?
+        assert resolve_ref(config, "actions", "checkout", "v4").is_err()
+    }
+}
+
+test "GitHub release index keeps prereleases in API order and rejects corrupt data" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/cache")
+        let config = Config { offline: true }
+        let file = "/cache/github/a/b/releases/index.json"
+        let index = GithubReleasesIndex { fetched_at: 123, releases: [
+            Release { tag_name: "v2-rc", published_at: "2024-01-01T00:00:00Z", prerelease: true },
+            Release { tag_name: "v1", published_at: "2023-01-01T00:00:00Z", prerelease: false },
+        ] }
+        github_write_cache(file, index)?
+        let releases = github_list_releases(config, "a", "b")?
+        assert releases.len() == 2
+        assert releases[0].prerelease
+        assert releases[1].tag_name == "v1"
+        std.sys.write_text(file, "[]")?
+        assert (try github_list_releases(config, "a", "b")).is_err()
+    }
+}
+
+test "GitHub API decodes annotated tag objects and skips unpublished releases" {
+    let response = std.json.decode<GithubRefResponse>("""
+        {"ref":"refs/tags/v4", "object":{"type":"tag", "sha":"aabbccdd11223344556677889900aabbccdd1122"}}
+        """)?
+    assert response.object.r#type == "tag"
+    assert github_full_sha(response.object.sha)
+    let batch = std.json.decode<Vec<GithubReleaseItem>>("""
+        [{"tag_name":"draft", "published_at":null, "prerelease":false},
+         {"tag_name":"v2", "published_at":"2024-01-01T00:00:00Z", "prerelease":true, "id":42}]
+        """)?
+    let releases: Vec<Release> = []
+    github_append_published(mut releases, batch)
+    assert releases.len() == 1
+    assert releases[0].tag_name == "v2"
+    assert releases[0].prerelease
+}
+
+test "GitHub curl status mapping requires a status line" {
+    assert github_response_body("[]\n200", "a/b")? == "[]"
+    assert (try github_response_body("[]\n", "a/b")).is_err()
+    let missing = try github_response_body("{}\n404", "a/b@v1")
+    assert missing.err().map { move e => e.message } == .Some("a/b@v1: ref not found on GitHub")
+    for status in ["403", "429"] {
+        let limited = try github_response_body("{}\n$status", "a/b")
+        assert limited.err().map { move e => e.message } == .Some("GitHub API rate limit exceeded")
+    }
+}
+
+test "GitHub keeps URL parameters and path traversal out of repository lookups" {
+    assert !github_repository_part("..")
+    assert !github_repository_part("a/b")
+    assert github_encoded_ref("feat/a+b#c?d")? == "feat/a%2Bb%23c%3Fd"
+    assert (try github_encoded_ref("a/../b")).is_err()
+    provide { std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("GITHUB_TOKEN", "  fixture\n")
+        assert github_token() == "fixture"
+        let rejected = try github_curl("https://api.github.com/", "bad\nheader")
+        assert rejected.err().map { move e => e.message } == .Some("invalid GitHub token")
+    }
+}

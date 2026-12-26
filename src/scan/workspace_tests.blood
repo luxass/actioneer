@@ -1,0 +1,210 @@
+namespace actioneer
+
+// tests/scan.rs: only the original fixtures live on the host. Workflows and
+// GitHub cache entries are written to a fresh in-memory filesystem per scan.
+priv fn checkout_releases() -> Vec<Release> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Vec<Release>>(std.sys.Fs.read_text("testdata/github/releases_checkout.json")?)?
+}
+
+priv fn seed_scan_tag(repository: str, tag: str, sha: str) needs { std.sys.Fs } fails { GithubError } {
+    let encoded = tag.replace("/", "%2F")
+    github_write_cache("/cache/github/$repository/refs/tags/$encoded.json", GithubCachedRef {
+        sha: sha.clone(), ref_kind: "tag", published_at: .Some("2020-01-01T00:00:00Z"), fetched_at: 1700000000
+    })?
+}
+
+priv fn seed_scan_releases(repository: str, releases: Vec<Release>) needs { std.sys.Fs } fails { GithubError } {
+    github_write_cache("/cache/github/$repository/releases/index.json", GithubReleasesIndex {
+        releases: releases.clone(), fetched_at: 1700000000
+    })?
+}
+
+priv fn offline_scan(paths: Vec<str>, pin: PinMode) -> AuditReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock } fails { NotFound } {
+    std.sys.Env.Test.set("ACTIONEER_CACHE", "/cache")
+    let invocation = Invocation { command: "audit", config: Config { offline: true, pin }, paths: paths.clone() }
+    scan_workspace(invocation).value()?.audit
+}
+
+priv fn scan_basic_workflow(directory: str, paths: Vec<str>) -> Stats needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, GithubError, NotFound } {
+    let source = std.sys.Fs.read_text("testdata/workflows/basic.yml")?
+    let releases = checkout_releases()?
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.write_text("$directory/ci.yml", source)?
+        let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        for repository in ["actions/checkout", "actions/setup-node"] {
+            seed_scan_tag(repository, "v4", sha)?
+            seed_scan_releases(repository, releases)?
+        }
+        seed_scan_tag("actions/setup-node", "v3", sha)?
+        offline_scan(paths, .Sha)?.stats
+    }
+}
+
+priv fn write_scan_workflow(source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".github/workflows")?
+    std.sys.write_text(".github/workflows/ci.yml", source)?
+}
+
+priv fn write_scan_checkout(pin: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_scan_workflow("jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@$pin\n")?
+}
+
+priv fn scan_sha_workflow(sha: str, comment: Option<str>, cached_tags: Vec<(str, str)>) -> AuditReport
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, GithubError, NotFound } {
+    let releases = checkout_releases()?
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let suffix = if comment is .Some(text) { " # $text" } else { "" }
+        write_scan_checkout("$sha$suffix")?
+        for entry in cached_tags {
+            let (tag, tag_sha) = entry
+            seed_scan_tag("actions/checkout", tag, tag_sha)?
+        }
+        seed_scan_releases("actions/checkout", releases)?
+        offline_scan([], .Sha)?
+    }
+}
+
+priv fn issue_field(issue: std.json.Value, key: str) -> str {
+    let value = issue.get(key) ?? std.json.Value.Null
+    value.as_str() ?? ""
+}
+
+// Check the public JSON shape in addition to the typed audit rules below.
+priv fn scan_issue(reference: ReferenceReport, kind: str) -> std.json.Value fails { NotFound, std.json.Bad } {
+    for issue in reference.issues {
+        let value = std.json.Value.parse(std.json.encode(issue))?
+        if issue_field(value, "kind") == kind { return value }
+    }
+    fail std.NotFound {}
+}
+
+test "scan_offline_produces_reference_reports" {
+    let stats = provide { std.sys.Host } { scan_basic_workflow(".github/workflows", [])? }
+    assert stats.workflows == 1
+    assert stats.references >= 3
+    assert stats.primary >= 3
+}
+
+test "scan_empty_repo_has_no_workflows" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert offline_scan([], .Sha)?.stats.workflows == 0
+    }
+}
+
+test "sha_matching_semver_comment_is_verified" {
+    let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let report = provide { std.sys.Host } { scan_sha_workflow(sha, .Some("v4.2.0"), [("v4.2.0", sha.clone())])? }
+    let reference = report.workflows[0].references[0]
+    assert reference.issues.is_empty()
+    assert reference.planned.is_none()
+}
+
+test "sha_mismatching_semver_comment_reports_expected_tag_sha" {
+    let pinned = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let expected = "b81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let report = provide { std.sys.Host } { scan_sha_workflow(pinned, .Some("v4.2.0"), [("v4.2.0", expected.clone())])? }
+    let reference = report.workflows[0].references[0]
+    let issue = scan_issue(reference, "sha-comment-mismatch")?
+    assert issue.len() == 3
+    assert issue_field(issue, "comment") == "v4.2.0"
+    assert issue_field(issue, "expected_sha") == expected
+    let planned = reference.planned.clone().get()?
+    assert planned.to_sha == expected
+    assert planned.to_comment == .Some("v4.2.0")
+}
+
+test "sha_semver_comment_offline_cache_miss_blocks_planning" {
+    let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let report = provide { std.sys.Host } { scan_sha_workflow(sha, .Some("v4.2.0"), [])? }
+    let reference = report.workflows[0].references[0]
+    let failure = scan_issue(reference, "resolution-failed")?
+    let message = issue_field(failure, "message")
+    assert message.contains("v4.2.0")
+    assert message.contains("offline cache miss")
+    assert reference.planned.is_none()
+    assert report.stats.blocked == 1
+}
+
+test "sha_short_pin_preserves_comment_resolution_failure" {
+    let report = provide { std.sys.Host } { scan_sha_workflow("a81bbbf", .Some("v4.2.0"), [])? }
+    let reference = report.workflows[0].references[0]
+    let found = false
+    for issue in reference.issues {
+        if issue is .ResolutionFailed { message } && message.contains("v4.2.0") { found = true }
+    }
+    assert found
+    assert reference.planned.is_none()
+    assert report.stats.blocked == 1
+}
+
+test "sha_without_comment_reports_unverifiable_provenance_without_remediation" {
+    let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let report = provide { std.sys.Host } { scan_sha_workflow(sha, .None, [("v4.2.0", sha.clone())])? }
+    let reference = report.workflows[0].references[0]
+    let issue = scan_issue(reference, "sha-provenance-unverifiable")?
+    assert issue.len() == 2
+    assert issue_field(issue, "sha") == sha
+    assert reference.planned.is_none()
+}
+
+test "sha_with_non_semver_comment_reports_unverifiable_provenance" {
+    let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+    let report = provide { std.sys.Host } { scan_sha_workflow(sha, .Some("trusted commit"), [])? }
+    let reference = report.workflows[0].references[0]
+    let issue = scan_issue(reference, "sha-provenance-unverifiable")?
+    assert issue.len() == 2
+    assert issue_field(issue, "sha") == sha
+    assert reference.planned.is_none()
+}
+
+test "scan_local_reusable_workflow_skips_remote_audit_and_resolution" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        write_scan_workflow("jobs:\n  build:\n    uses: ./.github/workflows/build.yml\n")?
+        let report = offline_scan([], .Sha)?
+        let reference = report.workflows[0].references[0]
+        assert reference.resolved.located.reference.raw == "./.github/workflows/build.yml"
+        assert reference.issues.is_empty()
+        assert reference.planned.is_none()
+        assert report.stats.blocked == 0
+        assert report.stats.primary == 0
+        assert report.stats.secondary == 1
+    }
+}
+
+test "scan_remote_reusable_workflow_still_receives_primary_pin_audit" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        write_scan_workflow("jobs:\n  build:\n    uses: octo/example/.github/workflows/build.yml@v1\n")?
+        seed_scan_tag("octo/example", "v1", "a81bbbf8298c0fa03ea29cdc473d45769f953675")?
+        seed_scan_releases("octo/example", [])?
+        let report = offline_scan([], .Sha)?
+        let reference = report.workflows[0].references[0]
+        assert reference.issues.contains(.NotShaPinned)
+        assert reference.planned.is_none()
+        assert report.stats.primary == 1
+    }
+}
+
+test "scan_major_only_tag_plans_normalization_and_flags_floating" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        write_scan_checkout("v4")?
+        let sha = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        seed_scan_tag("actions/checkout", "v4", sha)?
+        seed_scan_tag("actions/checkout", "v4.2.0", sha)?
+        seed_scan_releases("actions/checkout", releases)?
+        let report = offline_scan([], .Tag)?
+        let reference = report.workflows[0].references[0]
+        assert reference.issues.contains(.FloatingMajorPin { pin: "v4" })
+        let planned = reference.planned.clone().get()?
+        assert planned.from_version == .Some("v4")
+        assert planned.to_ref == "v4.2.0"
+    }
+}
+
+test "scan_explicit_workflow_file_path" {
+    let stats = provide { std.sys.Host } { scan_basic_workflow("custom", ["custom/ci.yml"])? }
+    assert stats.workflows == 1
+    assert stats.references >= 3
+}

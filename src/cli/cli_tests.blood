@@ -1,0 +1,147 @@
+namespace actioneer
+
+test "CLI defaults to interactive update and ignores root config" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.write_text("actioneer.toml", "pin = 'tag'")?
+        let invocation = parse_cli([]).value()?
+        assert invocation.command == "update"
+        assert invocation.paths.is_empty()
+        assert invocation.config.pin == .Sha
+        assert invocation.config.update == .Minor
+        assert invocation.config.mode.is_none()
+        assert invocation.config.min_release_age.is_none()
+        assert !invocation.config.skip_branches
+        assert !invocation.config.offline && !invocation.config.no_cache
+        assert !invocation.config.apply && !invocation.config.dry_run
+    }
+}
+
+test "CLI routes explicit commands and positional paths" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let invocation = parse_cli(["--pin", "tag", "audit", "workflows", "--mode=json", "ci.yml"]).value()?
+        assert invocation.command == "audit"
+        assert invocation.config.pin == .Tag
+        assert invocation.config.mode == .Some(.Json)
+        assert invocation.paths == ["workflows", "ci.yml"]
+        let implicit = parse_cli(["ci.yml", "--apply", "--", "-other.yml"]).value()?
+        assert implicit.command == "update"
+        assert implicit.paths == ["ci.yml", "-other.yml"]
+        assert implicit.config.apply
+        assert parse_cli(["--", "audit"]).value()?.paths == ["audit"]
+        assert parse_cli(["version"]).value()?.command == "version"
+        assert parse_cli(["version", "ci.yml"]).is_err()
+    }
+}
+
+test "CLI help and version flags bypass config" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".github")?
+        std.sys.write_text(".github/actioneer.toml", "invalid")?
+        for flag in ["-h", "--help", "help"] { assert parse_cli([flag.clone()]).value()?.command == "help" }
+        for flag in ["-V", "--version"] { assert parse_cli([flag.clone()]).value()?.command == "version" }
+        assert parse_cli(["update", "--help"]).value()?.command == "help"
+    }
+}
+
+test "CLI overrides TOML including explicit false" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".github")?
+        std.sys.write_text(".github/actioneer.toml", "pin='tag'\nupdate='major'\nmin-release-age='7d'\nskip_branches=true\noffline=true\nno_cache=false\nmode='plain'\napply=true\ndry_run=true")?
+        let stored = parse_cli([]).value()?.config
+        assert stored.pin == .Tag && stored.update == .Major
+        assert stored.min_release_age == .Some(CliDuration { amount: 7, unit: "d" }) && stored.skip_branches
+        assert stored.offline && !stored.no_cache
+        assert stored.mode == .Some(.Plain) && stored.apply && stored.dry_run
+        let invocation = parse_cli(["update", "--pin=sha", "--update", "patch", "--skip-branches=false", "--min-release-age=05h", "--offline", "false", "--no-cache", "--mode", "json", "--apply=false", "--dry-run=false"]).value()?
+        assert invocation.config.pin == .Sha && invocation.config.update == .Patch
+        assert invocation.config.min_release_age == .Some(CliDuration { amount: 5, unit: "h" }) && !invocation.config.skip_branches
+        assert !invocation.config.offline && invocation.config.no_cache
+        assert invocation.config.mode == .Some(.Json) && !invocation.config.apply && !invocation.config.dry_run
+    }
+}
+
+test "CLI validates cache conflict after overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".github")?
+        std.sys.write_text(".github/actioneer.toml", "offline=true")?
+        let message = parse_cli(["--no-cache"]).error()?
+        assert message.contains("offline") && message.contains("no_cache")
+        assert parse_cli(["--offline=false", "--no-cache"]).is_ok()
+    }
+}
+
+test "CLI rejects malformed TOML, unknown keys and incorrect types even when overridden" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".github")?
+        for source in ["[", "unknown=true", "skip-branches=true", "min_release_age='7d'", "apply='true'", "pin=false", "pin='bad'", "mode='tui'", "update='breaking'", "min-release-age='1w'", "[extra]"] {
+            std.sys.write_text(".github/actioneer.toml", source)?
+            assert parse_cli(["--pin=sha"]).error()?.contains("invalid config")
+        }
+    }
+}
+
+test "CLI validates values and rejects unknown or duplicate flags" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for flag in ["--pin", "--mode=", "--mode=tui", "--pin=commit", "--update=breaking", "--offline=no", "--dry_run", "--unknown", "-x"] {
+            assert parse_cli([flag.clone()]).is_err()
+        }
+        assert parse_cli(["--apply", "--apply=false"]).is_err()
+        assert parse_cli(["--mode", "--offline"]).is_err()
+        let preview = parse_cli(["update", "--dry-run", "ci.yml"]).value()?
+        assert preview.config.dry_run && !preview.config.apply
+        assert preview.paths == ["ci.yml"]
+    }
+}
+
+test "CLI accepts u64 durations with day, hour or minute units" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        for duration in ["0m", "4h", "30d", "18446744073709551615d"] {
+            assert parse_cli(["--min-release-age", duration.clone()]).value()?.config.min_release_age == .Some(cli_duration(duration).value()?)
+        }
+        for duration in ["", "d", "1x", "1.5d", "-2m", "10💡", "18446744073709551616h"] {
+            assert parse_cli(["--min-release-age=$duration"]).is_err()
+        }
+    }
+}
+
+test "discovery ignores missing default directory but rejects missing explicit paths" {
+    provide { std.sys.MemFs } {
+        assert discover([]).value()?.is_empty()
+        assert discover(["missing.yml"]).error()? == "workflow path not found: missing.yml"
+        std.sys.write_text("readme.md", "")?
+        assert discover(["readme.md"]).error()?.contains("not a workflow file")
+    }
+}
+
+test "discovery only lists YAML files directly in .github/workflows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".github/workflows/nested.yml")?
+        for name in ["release.yaml", "ci.yml", "README.md", "other.YML", ".yml", "nested.yml/ignored.yml"] {
+            std.sys.write_text(".github/workflows/$name", "")?
+        }
+        assert discover([]).value()? == [".github/workflows/ci.yml", ".github/workflows/release.yaml"]
+    }
+}
+
+test "discovery sorts and deduplicates overlapping explicit targets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("flows/empty")?
+        std.sys.write_text("flows/z.yml", "")?
+        std.sys.write_text("flows/a.yaml", "")?
+        assert discover(["flows/empty"]).value()?.is_empty()
+        assert discover(["flows/z.yml"]).value()? == ["flows/z.yml"]
+        assert discover(["flows/z.yml", "flows", "flows/", "./flows/a.yaml"]).value()? == ["flows/a.yaml", "flows/z.yml"]
+    }
+}
+
+test "discovery follows file links but skips dangling links and linked directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("flows")?
+        std.sys.write_text("flows/ci.yml", "")?
+        std.sys.Fs.symlink("ci.yml", "flows/link.yaml")?
+        std.sys.Fs.symlink("missing", "flows/missing.yml")?
+        std.sys.Fs.symlink(".", "flows/dir.yml")?
+        assert discover(["flows"]).value()? == ["flows/ci.yml", "flows/link.yaml"]
+        assert discover(["flows/link.yaml"]).value()? == ["flows/link.yaml"]
+    }
+}

@@ -1,9 +1,19 @@
 //! Human-readable labels for planned updates.
 
+use std::path::Path;
+
 use crate::config::PinMode;
 use crate::engine::PinKind;
 
 use super::types::{PlannedChange, ResolvedReference};
+
+/// Keep action directories visible: many manifests share the name action.yml.
+pub(crate) fn workflow_label(path: &Path) -> &str {
+    path.strip_prefix(".github/workflows")
+        .unwrap_or(path)
+        .to_str()
+        .unwrap_or("?")
+}
 
 /// Label for the current pin shown in tables and the TUI.
 pub fn plan_from_label(resolved: &ResolvedReference, planned: &PlannedChange) -> String {
@@ -28,15 +38,11 @@ pub fn plan_from_label(resolved: &ResolvedReference, planned: &PlannedChange) ->
 
 /// Label for the target pin shown in tables and the TUI.
 pub fn plan_to_label(planned: &PlannedChange, pin_mode: PinMode) -> String {
-    match pin_mode {
-        PinMode::Tag => planned
-            .to_comment
-            .clone()
-            .unwrap_or_else(|| planned.to_ref.clone()),
-        PinMode::Sha => match planned.to_comment.as_deref() {
-            Some(ver) => format!("{ver} ({})", short_pin(&planned.to_ref)),
-            None => short_pin(&planned.to_ref),
-        },
+    match (pin_mode, planned.to_comment.as_deref()) {
+        (PinMode::Tag, Some(version)) => version.to_owned(),
+        (_, Some(version)) => format!("{version} ({})", short_pin(&planned.to_ref)),
+        (PinMode::Sha, None) => short_pin(&planned.to_ref),
+        (_, None) => planned.to_ref.clone(),
     }
 }
 

@@ -9,7 +9,7 @@ use crate::config::{OutputMode, PinMode, RelativeDuration, UpdateLevel};
 #[derive(Debug, Args, Default)]
 /// Positional workflow files or flat directories supplied to a command.
 pub struct WorkflowPathArgs {
-    /// Workflow file(s) or directory to scan (default: .github/workflows/)
+    /// Workflow or action files and flat directories (default: workflows and composite actions)
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 }
@@ -27,7 +27,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Workflow file(s) or directory to scan (default: .github/workflows/)
+    /// Workflow or action files and flat directories (default: workflows and composite actions)
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
@@ -72,7 +72,7 @@ pub enum Command {
 /// Any value provided here takes precedence over the loaded `actioneer.toml`.
 #[derive(Debug, Default, Args)]
 pub struct ConfigArgs {
-    /// Pin mode: "sha" or "tag"
+    /// Pin by commit (sha), by tag (tag), or keep each reference’s style (auto)
     #[arg(long, global = true, value_name = "MODE")]
     pub pin: Option<PinMode>,
 

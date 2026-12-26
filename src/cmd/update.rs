@@ -9,7 +9,7 @@ use crate::config::{ActioneerConfig, OutputMode};
 use crate::github::GitHubClient;
 use crate::scan::{
     ApplyReport, ScanReport, all_planned_targets, apply, plan_from_label, plan_to_label,
-    scan_workspace,
+    scan_workspace, workflow_label,
 };
 
 /// Scan workflows, render or apply planned changes, and return the CLI status.
@@ -152,7 +152,7 @@ fn render_plan_plain(report: &ScanReport, config: &ActioneerConfig) {
 
     for (path, reference) in changes {
         let planned = reference.planned.as_ref().unwrap();
-        let workflow = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+        let workflow = workflow_label(path);
         let action = reference.resolved.located.reference.raw.as_str();
         let from = plan_from_label(&reference.resolved, planned);
         let to = plan_to_label(planned, config.pin);
@@ -206,11 +206,7 @@ pub fn print_apply_plain(apply_report: &ApplyReport, dry_run: bool) {
             apply_report.applied.len()
         );
         for change in &apply_report.applied {
-            let workflow = change
-                .workflow_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("?");
+            let workflow = workflow_label(&change.workflow_path);
             let loc = format!("{}:{}", workflow, change.line);
             println!(
                 "  {}  {}  {} {} {}",
@@ -232,11 +228,7 @@ pub fn print_apply_plain(apply_report: &ApplyReport, dry_run: bool) {
             ))
         );
         for failure in &apply_report.failures {
-            let workflow = failure
-                .workflow_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("?");
+            let workflow = workflow_label(&failure.workflow_path);
             let loc = format!("{}:{}", workflow, failure.line);
             println!("  {}  {}", c.workflow(&loc), c.error(&failure.message),);
         }

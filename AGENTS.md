@@ -4,7 +4,7 @@ Guide for AI agents working on this repository. User-facing docs: `README.md` an
 
 ## Purpose
 
-**actioneer** is a Rust CLI that audits GitHub Actions workflow pins and proposes/applies updates. It discovers `.github/workflows/*.{yml,yaml}`, parses `uses:` references, resolves them via GitHub, flags pin issues, plans semver-bump updates, and optionally rewrites workflow files.
+**actioneer** is a Rust CLI that audits GitHub Actions workflow pins and proposes/applies updates. It discovers workflows and composite actions, parses `uses:` references, resolves them via GitHub, flags pin issues, plans semver-bump updates, and optionally rewrites workflow files.
 
 ## Architecture map
 
@@ -19,7 +19,7 @@ src/
 │   ├── parse.rs     parse_workflow, line numbers, comment extraction
 │   ├── reference.rs parse_uses, classify_ref
 │   └── uses_line.rs split/join uses: lines for apply
-├── github/          GitHubClient: resolve_ref, list_releases; disk cache
+├── github/          GitHubClient: resolve_ref, list_releases, list_tags; disk cache
 ├── scan/            Shared pipeline for audit + update (scan once, render many)
 │   ├── mod.rs       scan_workspace orchestration
 │   ├── repository.rs Per-scan ref and release lookups, including failures
@@ -38,9 +38,9 @@ testdata/            Workflow YAML + GitHub API JSON fixtures
 docs/                Living specs: engine.md, github.md, scan.md, tui.md
 ```
 
-**Data flow:** `resolve_workflow_paths` → `parse_workflow` → `GitHubClient::resolve_ref` / `list_releases` → `audit::evaluate` + `plan::propose` → `ScanReport` → command render or `apply`.
+**Data flow:** `resolve_workflow_paths` → `parse_workflow` → `GitHubClient::resolve_ref` / `list_releases` / `list_tags` → `audit::evaluate` + `plan::propose` → `ScanReport` → command render or `apply`.
 
-**CLI paths:** optional positional `PATH` (file or flat directory); default is `.github/workflows/`. Example: `actioneer testdata/workflows/advanced.yml` opens update TUI for that file.
+**CLI paths:** Default scans include workflows, root and `.github/actions` manifests, and referenced local actions. Explicit `PATH` arguments restrict the scan to those files or flat directories. Do not follow local calls beyond those targets.
 
 ## Commands
 
@@ -56,7 +56,7 @@ docs/                Living specs: engine.md, github.md, scan.md, tui.md
 
 Config file: `.github/actioneer.toml` (optional; defaults apply). CLI flags override config (`cli::ConfigArgs` → `ActioneerConfig::apply_overrides`).
 
-**Pin modes:** `sha` (default) writes `@<full-sha> # <tag>`; `tag` writes `@<tag>`.
+**Pin modes:** `sha` (default) writes `@<full-sha> # <tag>`, `tag` writes `@<tag>`, and `auto` keeps each reference’s style. Preserve notes after a version comment.
 
 **Blocking audit issues** (no update planned): `ReleaseTooYoung`, `SkippedBranch`, `ResolutionFailed`.
 
@@ -64,18 +64,16 @@ Config file: `.github/actioneer.toml` (optional; defaults apply). CLI flags over
 
 ### Implemented
 
-- Workflow discovery + engine parse (actions, reusable workflows, docker, local)
-- GitHub ref resolution and release listing with a one-hour online cache and offline reuse
+- Workflow and composite action discovery and parsing (actions, reusable workflows, Docker, local)
+- Up to four repositories in parallel. Share a release or tag index per repository. Cache for one hour online and reuse offline.
 - Audit: mutable branch, short SHA, not SHA-pinned, comment mismatch, min-release-age, secondary refs, resolution failures
-- Update planner: actions and remote job-level reusable workflows, semver levels, skip-branches, pin sha/tag
+- Update planner: actions and remote job-level reusable workflows, semver levels, skip-branches
 - Apply with on-disk line verification; CLI and TUI paths
 - TUI: background scan, selection, apply-on-Enter, exit with colored summary
 - Offline / no-cache modes
 
 ### Deferred (do not implement without spec update)
 
-- Composite `action.yml` parsing
-- Async parallel GitHub fetches
 - `cache clear` command
 - Rate-limit retry/backoff
 - Non-`v`-prefixed tag heuristic

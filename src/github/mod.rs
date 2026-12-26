@@ -1,6 +1,6 @@
 //! GitHub API client with disk caching.
 //!
-//! Resolves `owner/repo@git_ref` to a commit SHA and lists repository releases.
+//! Resolves `owner/repo@git_ref` to a commit SHA and lists releases and tags.
 //! The scan layer uses the releases index to enrich resolved refs and enforce
 //! release-age policy without a per-ref release request.
 //!
@@ -28,11 +28,13 @@
 
 mod cache;
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::{fmt, io};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::cache::CacheDir;
 use crate::config::ActioneerConfig;
@@ -198,7 +200,7 @@ struct GitRefObject {
     kind: String,
 }
 
-/// `GET /repos/{owner}/{repo}/commits/{short_sha}` response.
+/// Commit returned by the commits API or embedded in a repository tag.
 #[derive(Deserialize)]
 struct CommitResponse {
     sha: String,
@@ -210,6 +212,85 @@ struct ReleaseListItem {
     tag_name: String,
     published_at: Option<String>,
     prerelease: bool,
+}
+
+/// `GET /repos/{owner}/{repo}/tags` response (partial).
+#[derive(Deserialize)]
+struct TagListItem {
+    name: String,
+    commit: CommitResponse,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TagsIndex {
+    tags: HashMap<String, String>,
+    fetched_at: u64,
+}
+
+/// A paginated repository resource stored as one cache entry.
+trait RepositoryIndex: Serialize + DeserializeOwned {
+    const RESOURCE: &'static str;
+    type Item: DeserializeOwned;
+
+    fn fetched_at(&self) -> u64;
+    fn from_items(items: Vec<Self::Item>) -> Result<Self, GitHubError>;
+
+    fn validate_cached(&self) -> Result<(), GitHubError> {
+        Ok(())
+    }
+}
+
+impl RepositoryIndex for ReleasesIndex {
+    const RESOURCE: &'static str = "releases";
+    type Item = ReleaseListItem;
+
+    fn fetched_at(&self) -> u64 {
+        self.fetched_at
+    }
+
+    fn from_items(items: Vec<ReleaseListItem>) -> Result<Self, GitHubError> {
+        let releases = items
+            .into_iter()
+            .filter_map(|item| {
+                Some(Release {
+                    tag_name: item.tag_name,
+                    published_at: item.published_at?,
+                    prerelease: item.prerelease,
+                })
+            })
+            .collect();
+        Ok(Self {
+            releases,
+            fetched_at: cache::now_secs(),
+        })
+    }
+}
+
+impl RepositoryIndex for TagsIndex {
+    const RESOURCE: &'static str = "tags";
+    type Item = TagListItem;
+
+    fn fetched_at(&self) -> u64 {
+        self.fetched_at
+    }
+
+    fn from_items(items: Vec<TagListItem>) -> Result<Self, GitHubError> {
+        let mut tags = HashMap::with_capacity(items.len());
+        for item in items {
+            validate_sha(&item.commit.sha, None)?;
+            tags.insert(item.name, item.commit.sha);
+        }
+        Ok(Self {
+            tags,
+            fetched_at: cache::now_secs(),
+        })
+    }
+
+    fn validate_cached(&self) -> Result<(), GitHubError> {
+        self.tags
+            .values()
+            .try_for_each(|sha| validate_sha(sha, None))
+    }
 }
 
 #[derive(Clone)]
@@ -254,6 +335,7 @@ pub struct GitHubClient {
     offline: bool,
     cache: Option<CacheDir>,
     endpoint: ApiEndpoint,
+    scan_rate_limit: Option<Arc<AtomicBool>>,
 }
 
 impl GitHubClient {
@@ -290,6 +372,15 @@ impl GitHubClient {
             offline,
             cache,
             endpoint,
+            scan_rate_limit: None,
+        }
+    }
+
+    /// Stop new requests on all workers after a 403 or 429, but allow a later scan to retry.
+    pub(crate) fn for_scan(&self) -> Self {
+        Self {
+            scan_rate_limit: Some(Arc::default()),
+            ..self.clone()
         }
     }
 
@@ -297,12 +388,24 @@ impl GitHubClient {
     ///
     /// Full SHAs need no I/O. Short SHAs (7 to 39 hex digits) use the commits API.
     /// Tags and branches use the Git refs API, with one extra request for annotated
-    /// tags. The scan layer adds release dates from [`Self::list_releases`].
+    /// tags. Offline tag lookups also try the cached [`Self::list_tags`] index.
+    /// The scan layer adds release dates from [`Self::list_releases`].
     pub fn resolve_ref(
         &self,
         owner: &str,
         repo: &str,
         git_ref: &str,
+    ) -> Result<ResolvedRef, GitHubError> {
+        self.resolve_ref_with_tags(owner, repo, git_ref, None)
+    }
+
+    /// A tag index is a fallback. An individual cached ref always takes precedence.
+    pub(crate) fn resolve_ref_with_tags(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: &str,
+        tags: Option<&HashMap<String, String>>,
     ) -> Result<ResolvedRef, GitHubError> {
         validate_repository(owner, repo)?;
         let ref_kind = classify_ref(git_ref);
@@ -343,6 +446,20 @@ impl GitHubClient {
             });
         }
 
+        if ref_kind == RefKind::Tag {
+            let indexed = match tags {
+                Some(tags) => tags.get(git_ref).cloned(),
+                None if self.offline => self.list_tags(owner, repo)?.remove(git_ref),
+                None => None,
+            };
+            if let Some(sha) = indexed {
+                return Ok(ResolvedRef {
+                    sha,
+                    ref_kind,
+                    published_at: None,
+                });
+            }
+        }
         if self.offline {
             return Err(GitHubError::Offline);
         }
@@ -371,69 +488,61 @@ impl GitHubClient {
     /// Results are cached at `{cache}/github/{owner}/{repo}/releases/index.json`
     /// using the same offline/no_cache policy as [`Self::resolve_ref`].
     pub fn list_releases(&self, owner: &str, repo: &str) -> Result<Vec<Release>, GitHubError> {
+        Ok(self.list_index::<ReleasesIndex>(owner, repo)?.releases)
+    }
+
+    /// Map repository tag names to full commit SHAs without per-tag requests.
+    /// The cache stores the entire map in `tags/index.json`, separate from `refs/tags/`.
+    pub fn list_tags(
+        &self,
+        owner: &str,
+        repo: &str,
+    ) -> Result<HashMap<String, String>, GitHubError> {
+        Ok(self.list_index::<TagsIndex>(owner, repo)?.tags)
+    }
+
+    fn list_index<I: RepositoryIndex>(&self, owner: &str, repo: &str) -> Result<I, GitHubError> {
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 10;
+
         validate_repository(owner, repo)?;
+        let resource = I::RESOURCE;
         let path = self
             .cache
             .as_ref()
-            .map(|cache| cache::releases_index_path(cache, owner, repo));
+            .map(|cache| cache::index_path(cache, owner, repo, resource));
         if let Some(path) = &path
-            && let Some(index) = cache::read_entry::<ReleasesIndex>(path)?
-            && cache::is_usable(index.fetched_at, cache::now_secs(), self.offline)
+            && let Some(index) = cache::read_entry::<I>(path)?
+            && cache::is_usable(index.fetched_at(), cache::now_secs(), self.offline)
         {
-            return Ok(index.releases);
+            index.validate_cached()?;
+            return Ok(index);
         }
 
         if self.offline {
             return Err(GitHubError::Offline);
         }
 
-        let index = ReleasesIndex {
-            releases: self.api_list_releases(owner, repo)?,
-            fetched_at: cache::now_secs(),
-        };
-        if let Some(path) = path {
-            cache::write_entry(&path, &index)?;
-        }
-        Ok(index.releases)
-    }
-
-    fn api_list_releases(&self, owner: &str, repo: &str) -> Result<Vec<Release>, GitHubError> {
-        let mut all = Vec::new();
-        let mut page = 1u32;
-
-        loop {
-            let path = format!("/repos/{owner}/{repo}/releases?per_page=100&page={page}");
-            let batch: Vec<ReleaseListItem> = self.get_json(&path, || GitHubError::NotFound {
+        let mut items = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let url = format!("/repos/{owner}/{repo}/{resource}?per_page={PAGE_SIZE}&page={page}");
+            let batch: Vec<I::Item> = self.get_json(&url, || GitHubError::NotFound {
                 owner: owner.to_string(),
                 repo: repo.to_string(),
                 git_ref: String::new(),
             })?;
-
-            if batch.is_empty() {
-                break;
-            }
-
-            let batch_len = batch.len();
-            for item in batch {
-                if let Some(published_at) = item.published_at {
-                    all.push(Release {
-                        tag_name: item.tag_name,
-                        published_at,
-                        prerelease: item.prerelease,
-                    });
-                }
-            }
-
-            if batch_len < 100 {
-                break;
-            }
-            page += 1;
-            if page > 10 {
+            let last_page = batch.len() < PAGE_SIZE;
+            items.extend(batch);
+            if last_page {
                 break;
             }
         }
 
-        Ok(all)
+        let index = I::from_items(items)?;
+        if let Some(path) = path {
+            cache::write_entry(&path, &index)?;
+        }
+        Ok(index)
     }
 
     fn api_resolve_sha(
@@ -477,11 +586,18 @@ impl GitHubClient {
     /// `not_found_err` is called to construct the error when the server responds
     /// with HTTP 404. Rate-limit responses (403/429) map to
     /// [`GitHubError::RateLimited`].
-    fn get_json<T: for<'de> Deserialize<'de>>(
+    fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
         not_found_err: impl FnOnce() -> GitHubError,
     ) -> Result<T, GitHubError> {
+        if self
+            .scan_rate_limit
+            .as_ref()
+            .is_some_and(|limited| limited.load(Ordering::Relaxed))
+        {
+            return Err(GitHubError::RateLimited);
+        }
         let mut req = self
             .agent
             .get(self.endpoint.request_uri(path)?)
@@ -501,7 +617,12 @@ impl GitHubClient {
         match resp.status().as_u16() {
             200..=299 => resp.body_mut().read_json().map_err(map_body_error),
             404 => Err(not_found_err()),
-            403 | 429 => Err(GitHubError::RateLimited),
+            403 | 429 => {
+                if let Some(limited) = &self.scan_rate_limit {
+                    limited.store(true, Ordering::Relaxed);
+                }
+                Err(GitHubError::RateLimited)
+            }
             status => Err(GitHubError::Http {
                 status,
                 message: String::new(),
@@ -641,6 +762,10 @@ mod tests {
             ));
             assert!(matches!(
                 client.list_releases("owner", name),
+                Err(GitHubError::InvalidData(_))
+            ));
+            assert!(matches!(
+                client.list_tags("owner", name),
                 Err(GitHubError::InvalidData(_))
             ));
         }

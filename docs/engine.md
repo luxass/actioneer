@@ -10,7 +10,7 @@ The engine is a pure parsing layer: YAML content in → typed references out.
 It does **no** I/O, no network requests, and no file discovery.
 
 ```
-&str (raw workflow YAML)
+&str (workflow or action manifest YAML)
         │
         ▼
   parse_workflow()
@@ -20,6 +20,9 @@ It does **no** I/O, no network requests, and no file discovery.
         ├─ for each jobs.<id>:
         │    • job-level `uses` (reusable workflow call)
         │    • step-level `uses` (per step)
+        │
+        ├─ if runs.using == "composite":
+        │    • step-level `uses` in runs.steps
         │
         ├─ parse_uses() per raw string
         │
@@ -122,8 +125,8 @@ Classifies **how** the `@ref` component is pinned:
 | `subpath` | `Option<String>` | Third segment+; local path; docker image:tag |
 | `git_ref` | `Option<String>` | The `@ref` part only |
 | `step_name` | `Option<String>` | Step `name:` field if present |
-| `job_id` | `String` | Map key under `jobs:` |
-| `job_name` | `Option<String>` | Job `name:` field if present |
+| `job_id` | `String` | Map key under `jobs:` or `runs` for a composite action |
+| `job_name` | `Option<String>` | Job `name:` field if present. `None` for a composite action |
 | `step_index` | `Option<usize>` | Zero-based index; `None` for job-level `uses:` |
 | `line` | `Option<u32>` | 1-based line number (best-effort) |
 | `line_comment` | `Option<String>` | Trailing comment text (without `#`); `None` if absent or empty |
@@ -139,6 +142,39 @@ Returned by [`comment_matches_ref`] after comparing `line_comment` against `git_
 | `Mismatch { comment, expected }` | Comment is present but does not match |
 
 ## Assumptions and design decisions
+
+### Workflow and action discovery
+
+`src/discovery.rs` selects files before the engine parses them.
+With no explicit paths, `resolve_workflow_paths` looks in three places:
+
+| Location | Files |
+|----------|-------|
+| `.github/workflows/` | `.yml` and `.yaml` files directly in this directory |
+| Repository root | `action.yml` and `action.yaml` |
+| `.github/actions/` and its subdirectories | Only `action.yml` and `action.yaml` |
+
+Default discovery skips directory symlinks. It finds action manifests even if
+`.github/workflows/` does not exist.
+
+Explicit paths replace the defaults. You can specify any `.yml` or `.yaml` file,
+including an action manifest elsewhere in the repository. A directory selects only the
+YAML files directly inside it. Discovery sorts the paths and removes duplicates.
+
+### Composite action manifests
+
+A composite action groups steps in an action manifest. If `runs.using` is `composite`,
+`parse_workflow` reads `runs.steps[*].uses` in step order. It skips `run:` scripts
+and ignores `runs` for other action types.
+
+The engine assigns composite steps the job ID `runs` and no job name.
+The top-level action name stays in `WorkflowDocument.name`. Each reference keeps
+its step name and zero-based index in `runs.steps`. The index counts script steps too.
+
+Workflow and composite steps share the same reference classification and
+[line tracking](#line-tracking). The engine records local references such as
+`./.github/actions/setup` without opening other files. During a repository scan, the
+[scan layer](scan.md#cli-workflow-targets) follows those calls to find additional manifests.
 
 ### `uses:` forms supported
 
@@ -175,12 +211,18 @@ comment in `ActionReference::line_comment`. A comment starts with `#` after
 whitespace outside the value. The engine trims the comment and treats an empty
 comment as `None`. A `#` inside a quoted value belongs to the value.
 
+Keep the entire comment for stale-line checks. Only the first word can supply a version.
+For example, `# v4.2.0 build only` names `v4.2.0`. Apply changes the pin and that word in the original line.
+It preserves the spacing and the rest of the comment. A note without a version stays in place when a version is inserted.
+The engine recognizes a prerelease such as `v4.1.0-rc.1` in a comment even though the planner selects only stable updates.
+
 **Matching via `comment_matches_ref`:**
 
 | Input | Result |
 |-------|--------|
 | No `line_comment` | `NoComment` |
-| `line_comment == git_ref` (exact) | `Match` |
+| Exact ref comment or leading version equal to `git_ref` | `Match` |
+| Full or short SHA with a leading version comment | `Match` pending the scan’s provenance check |
 | `pin_kind == FullSha` and `line_comment` contains `git_ref` | `Match` |
 | Anything else | `Mismatch { comment, expected }` |
 
@@ -206,8 +248,8 @@ the most widely deployed Rust YAML+serde integration. Migration path when needed
 - `serde_yaml_ng` (community continuation of 0.9) - drop-in swap
 - `marked_yaml` - adds source location support at the cost of a different deserialization model
 
-The `on:` top-level trigger key is ignored during deserialization (only `name` and `jobs`
-are extracted), so no conflict with YAML 1.1 boolean parsing of `on`.
+The parser reads only `name`, `jobs`, and `runs` at the top level. It ignores the
+`on:` trigger key, so YAML 1.1 boolean parsing of `on` does not affect the result.
 
 ### IndexMap for job order
 
@@ -237,14 +279,8 @@ Update this section as decisions are made.
 
 ### OQ-1: Composite `action.yml` files
 
-Should the engine also parse `action.yml` / `action.yaml` files to extract `uses:` entries
-from composite action steps?
-
-**Impact:** Would require a separate entry point (e.g., `parse_action`) and possibly a
-separate type alongside `WorkflowDocument`.
-
-**Decision (2026-06-27):** Out of scope for now. Workflows only. Revisit when file
-discovery or composite-action audit is implemented.
+Decision: Use `parse_workflow` and `WorkflowDocument` for both workflows and
+[composite action manifests](#composite-action-manifests).
 
 ### OQ-2: Reusable workflows vs. regular actions - same type or separate?
 
@@ -325,8 +361,5 @@ are type-level hooks for this classification. No config flags (`include_local`,
 
 These integration points are intentionally left unimplemented:
 
-- **File discovery** - locating `*.yml` files under `.github/workflows/` belongs in a
-  higher-level layer, not the engine.
 - **GitHub API / version resolution** - no network calls from the engine, ever.
 - **Caching** - the engine is stateless; caching wraps it from the outside.
-- **`action.yml` composite actions** - see OQ-1.

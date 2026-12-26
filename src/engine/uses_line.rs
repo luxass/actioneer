@@ -58,6 +58,26 @@ pub fn split(line: &str) -> Option<UsesLine> {
     })
 }
 
+impl UsesLine {
+    /// Replace the parsed spans from right to left, leaving all other bytes intact.
+    pub(crate) fn replace_in(&self, source: &str, value: &str, comment: Option<&str>) -> String {
+        let mut line = source.to_owned();
+        if let Some(text) = comment {
+            let end = source.trim_end().len();
+            if let Some(old) = &self.comment {
+                line.replace_range(end - old.len()..end, text);
+            } else if source[..end].ends_with('#') {
+                line.insert_str(end, &format!(" {text}"));
+            } else {
+                line.insert_str(end, &format!(" # {text}"));
+            }
+        }
+        let start = self.head.len() + usize::from(self.quote != QuoteStyle::None);
+        line.replace_range(start..start + self.value.len(), value);
+        line
+    }
+}
+
 /// Rebuild a full source line with a new action value and comment.
 pub fn join(line: &UsesLine, value: &str, comment: Option<&str>) -> String {
     format!(

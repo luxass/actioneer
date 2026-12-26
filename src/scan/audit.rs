@@ -5,7 +5,7 @@ use crate::engine::{AuditTier, CommentMatch, PinKind, ReferenceKind};
 use crate::github::ResolvedRef;
 
 use super::CommentTagResolution;
-use super::pin::{TagShape, VersionBaseline, classify_tag, version_baseline};
+use super::pin::{VersionLine, VersionPin, classify_tag, written_version_tag};
 use super::releases::ReleaseCatalog;
 use super::types::{AuditIssue, ResolvedReference};
 
@@ -54,7 +54,10 @@ pub(super) fn evaluate(
 
     if reference.pin_kind == PinKind::Tag
         && let Some(git_ref) = reference.git_ref.as_deref()
-        && matches!(classify_tag(git_ref), TagShape::MajorOnly(_))
+        && matches!(
+            classify_tag(git_ref),
+            VersionPin::Floating(VersionLine { minor: None, .. })
+        )
     {
         issues.push(AuditIssue::FloatingMajorPin {
             pin: git_ref.to_string(),
@@ -116,6 +119,7 @@ fn check_comment_semantics(resolved: &ResolvedReference, issues: &mut Vec<AuditI
     let reference = &resolved.located.reference;
 
     if !matches!(reference.pin_kind, PinKind::FullSha | PinKind::ShortSha)
+        && reference.comment_version().is_some()
         && let CommentMatch::Mismatch { comment, expected } = &resolved.comment_match
     {
         issues.push(AuditIssue::CommentMismatch {
@@ -131,15 +135,28 @@ fn check_update_blocked_by_config(
     config: &ActioneerConfig,
     issues: &mut Vec<AuditIssue>,
 ) {
-    let VersionBaseline::Exact(current) = version_baseline(&resolved.located.reference) else {
+    if config.update == UpdateLevel::Major {
+        return;
+    }
+    let reference = &resolved.located.reference;
+    let Some(current) = written_version_tag(reference) else {
         return;
     };
-    if config.update != UpdateLevel::Major
-        && releases.newer(&current, config.update).is_none()
-        && let Some(latest) = releases.newer(&current, UpdateLevel::Major)
+    let pin = classify_tag(current);
+    let newer = |level| match &pin {
+        VersionPin::Exact(version) => releases.newer(version, level),
+        VersionPin::Floating(line)
+            if config.pin == PinMode::Auto && reference.pin_kind == PinKind::Tag =>
+        {
+            releases.next_line(*line, level).map(|(tag, _)| tag)
+        }
+        _ => None,
+    };
+    if newer(config.update).is_none()
+        && let Some(latest) = newer(UpdateLevel::Major)
     {
         issues.push(AuditIssue::UpdateBlockedByConfig {
-            current_version: format!("v{current}"),
+            current_version: current.to_owned(),
             available_version: latest.to_owned(),
             update_level: config.update.to_string(),
         });

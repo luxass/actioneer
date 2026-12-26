@@ -1,108 +1,75 @@
 //! Pin classification and target-line construction for audit and plan.
 
-use semver::Version;
-
-use crate::config::{ActioneerConfig, PinMode};
 use crate::engine::{ActionReference, PinKind};
 
 use super::types::PlannedChange;
 
-/// Shape of a version tag string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TagShape {
-    MajorOnly(u64),
-    FullSemver(Version),
-    Partial,
-    NotVersion,
-}
+pub(super) use crate::engine::{VersionLine, VersionPin, classify_tag};
 
-/// Baseline for semver comparisons — derived from the written pin only.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VersionBaseline {
-    Exact(Version),
-    MajorOnly(u64),
-    Unknown,
-}
-
-pub fn classify_tag(git_ref: &str) -> TagShape {
-    let Some(without_v) = git_ref.strip_prefix('v') else {
-        return TagShape::NotVersion;
-    };
-
-    if !without_v.is_empty()
-        && without_v.chars().all(|c| c.is_ascii_digit())
-        && let Ok(major) = without_v.parse::<u64>()
-    {
-        return TagShape::MajorOnly(major);
-    }
-
-    if without_v.chars().any(|c| c == '.') {
-        if let Ok(v) = Version::parse(without_v) {
-            if v.pre.is_empty() {
-                return TagShape::FullSemver(v);
-            }
-            return TagShape::Partial;
-        }
-        return TagShape::Partial;
-    }
-
-    TagShape::NotVersion
-}
-
-/// Version label as written on the `uses:` line (tag or SHA comment).
-pub fn written_version_tag(reference: &ActionReference) -> Option<&str> {
+/// Human notes after a version are not part of the Git ref.
+pub(super) fn written_version_tag(reference: &ActionReference) -> Option<&str> {
     match reference.pin_kind {
         PinKind::Tag => reference.git_ref.as_deref(),
-        PinKind::FullSha | PinKind::ShortSha => reference.line_comment.as_deref(),
+        PinKind::FullSha | PinKind::ShortSha => reference.comment_version(),
         _ => None,
     }
 }
 
-/// Semver baseline from the written pin — no GitHub calls.
-pub fn version_baseline(reference: &ActionReference) -> VersionBaseline {
-    let Some(written) = written_version_tag(reference) else {
-        return VersionBaseline::Unknown;
-    };
-    match classify_tag(written) {
-        TagShape::FullSemver(v) => VersionBaseline::Exact(v),
-        TagShape::MajorOnly(major) => VersionBaseline::MajorOnly(major),
-        _ => VersionBaseline::Unknown,
-    }
+pub(super) fn version_baseline(reference: &ActionReference) -> VersionPin {
+    written_version_tag(reference).map_or(VersionPin::Unknown, classify_tag)
 }
 
-pub(super) fn target_comment<'a>(
-    pin: PinMode,
-    planned: &'a PlannedChange,
-    reference: &ActionReference,
-) -> Option<&'a str> {
-    match pin {
-        PinMode::Sha => planned.to_comment.as_deref(),
-        PinMode::Tag => reference
-            .line_comment
-            .as_ref()
-            .map(|_| planned.to_ref.as_str()),
-    }
-}
-
-pub fn would_change(
+/// Replace only a leading version. A note without a version stays verbatim.
+pub(super) fn target_comment(
     reference: &ActionReference,
     planned: &PlannedChange,
-    config: &ActioneerConfig,
-) -> bool {
+) -> Option<String> {
+    let note = reference.line_comment.as_deref().unwrap_or_default();
+    if let Some(old) = reference.comment_version() {
+        let tag = planned.to_comment.as_ref().unwrap_or(&planned.to_ref);
+        return Some(format!("{tag}{}", &note[old.len()..]));
+    }
+    let tag = planned.to_comment.as_ref()?;
+    Some(if note.is_empty() {
+        tag.clone()
+    } else {
+        format!("{tag} {note}")
+    })
+}
+
+pub(super) fn would_change(reference: &ActionReference, planned: &PlannedChange) -> bool {
     reference.git_ref.as_deref() != Some(&planned.to_ref)
-        || reference.line_comment.as_deref() != target_comment(config.pin, planned, reference)
+        || target_comment(reference, planned)
+            .is_some_and(|text| Some(&text) != reference.line_comment.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use semver::Version;
 
     #[test]
     fn classify_major_only_and_full_semver() {
-        assert_eq!(classify_tag("v4"), TagShape::MajorOnly(4));
+        assert_eq!(
+            classify_tag("v4"),
+            VersionPin::Floating(VersionLine {
+                major: 4,
+                minor: None
+            })
+        );
+        assert_eq!(
+            classify_tag("v4.1"),
+            VersionPin::Floating(VersionLine {
+                major: 4,
+                minor: Some(1)
+            })
+        );
+        for invalid in ["v4.", "v4.1.0-rc.2", "4.1.0", "v4.1.2.3", "vnext"] {
+            assert_eq!(classify_tag(invalid), VersionPin::Unknown);
+        }
         assert_eq!(
             classify_tag("v4.2.0"),
-            TagShape::FullSemver(Version::new(4, 2, 0))
+            VersionPin::Exact(Version::new(4, 2, 0))
         );
     }
 
@@ -125,7 +92,7 @@ mod tests {
         };
         assert_eq!(
             version_baseline(&reference),
-            VersionBaseline::Exact(Version::new(4, 1, 0))
+            VersionPin::Exact(Version::new(4, 1, 0))
         );
     }
 
@@ -156,10 +123,6 @@ mod tests {
                 level: "minor".into(),
             },
         };
-        let config = ActioneerConfig {
-            pin: PinMode::Tag,
-            ..Default::default()
-        };
-        assert!(would_change(&reference, &planned, &config));
+        assert!(would_change(&reference, &planned));
     }
 }

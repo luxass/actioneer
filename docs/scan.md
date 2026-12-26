@@ -12,14 +12,15 @@
 repo root
     │
     ▼
-resolve_workflow_paths()      → .github/workflows/* or explicit PATH args
+resolve_workflow_paths()      → workflow and action files or explicit PATH args
     │
     ▼
 parse_workflow()              → ActionReference (engine)
     │
     ▼
 GitHubClient::resolve_ref()   → ResolvedRef (current pin)
-GitHubClient::list_releases()   → candidate versions (update planner)
+GitHubClient::list_releases() → published versions and dates
+GitHubClient::list_tags()     → versions and commits for tag-only repositories
     │
     ▼
 audit::evaluate()             → Vec<AuditIssue>
@@ -36,7 +37,7 @@ ScanReport
 **Same SHA ≠ same pin.** `@v4`, `@v4.2.0`, and `@abc123… # v4.2.0` can resolve to the same
 commit but represent different pinning intent. Audit and plan share helpers in `src/scan/pin.rs`:
 
-- `classify_tag` / `version_baseline` — major-line (`v4`) vs full semver (`v4.2.0`) from the written pin
+- `classify_tag` / `version_baseline` distinguish floating tags (`v4`, `v4.2`) and full versions (`v4.2.0`).
 - `target_comment` / `would_change` compare the proposed pin and comment to the values on disk.
 
 ### Reusable workflow policy
@@ -54,11 +55,14 @@ Apply preserves the workflow path, job inputs, and secrets. A reusable workflow 
 | Call | When |
 |------|------|
 | `list_releases` | Once per repo (cached) |
+| `list_tags` | If the release list is empty and no positive release age applies |
 | `resolve_ref` on current pin | Once per unique `uses:` ref (cached) |
 | `resolve_ref` on comment tag | Once for SHA pins with full-semver comments |
-| `resolve_ref` on plan target | Once when an update is proposed |
+| `resolve_ref` on plan target | Once per target version and, in auto mode, once per proposed floating tag |
 | `resolve_ref` during major-line infer | Only when `@v4` needs effective semver; newest releases first, stops on match |
 
+The scanner groups references by repository. Up to four workers resolve independent repositories online.
+Offline scans use one worker. Results stay in path and document order, regardless of response order.
 The scanner shares each lookup result, including failures, across all files in one scan.
 Repository names are case insensitive. Ref names are case sensitive.
 `--no-cache` disables disk access for the cache but keeps this per-scan sharing.
@@ -66,10 +70,13 @@ See [GitHub cache policy](github.md#cache-policy) for online expiry and offline 
 
 The scanner parses and orders stable release versions once per repository.
 It uses the release index for publication dates, not a separate request per tag.
+Only a successful empty release list enables the tag fallback. A failed request never does.
+The tag index supplies commit IDs without one request per tag. A usable individual ref takes precedence over that index.
+A positive minimum age disables this fallback. A commit date cannot establish when someone published a tag.
 It does not request the release list for branches or for SHAs without a version baseline.
 `--skip-branches` skips even the branch lookup.
 
-For `@v4`, the planner first compares the pinned commit with the newest eligible release on that major line.
+When expanding `@v4` to a full tag or SHA, the planner first compares the pinned commit with the newest eligible release on that major line.
 If the commits match, it can normalize the pin without a version bump.
 Otherwise it resolves stable releases on that line from newest to oldest until it finds the commit.
 If none match, the planner leaves the pin alone rather than assuming `v4.0.0` and risking a downgrade.
@@ -83,8 +90,8 @@ not resolve every release tag or claim to prove that a commit is absent from all
    issue.
 2. A full-semver comment whose tag resolves to a different SHA emits `ShaCommentMismatch`
    (`sha-comment-mismatch` in JSON), carrying `comment` and the full `expected_sha`. This issue does
-   not block planning; if the comment names an official release from `list_releases`, the planner
-   may re-pin to that exact release.
+   not block planning. If the comment names an eligible version in the active release or tag index,
+   the planner can re-pin to that exact version.
 3. A full-semver comment that cannot be resolved in the active cache/network mode emits
    `ResolutionFailed` (`resolution-failed` in JSON). Its safe message identifies the comment tag
    and failure category without including raw HTTP bodies. The issue blocks planning.
@@ -116,7 +123,7 @@ API budget above.
 ```rust
 pub fn scan_workspace(
     root: &Path,
-    workflow_paths: &[PathBuf],  // empty = .github/workflows/
+    workflow_paths: &[PathBuf],  // empty = repository discovery
     config: &ActioneerConfig,
     client: &GitHubClient,
 ) -> Result<ScanReport, ScanError>
@@ -129,12 +136,15 @@ Boolean flags take an optional value with `=`, so a flag never consumes the next
 
 | Invocation | Scans |
 |------------|-------|
-| `actioneer` | `root/.github/workflows/*.{yml,yaml}` |
+| `actioneer` | Flat `.github/workflows`, root `action.yml` or `action.yaml`, and manifests under `.github/actions` |
 | `actioneer testdata/workflows/advanced.yml` | that file |
 | `actioneer testdata/workflows` | `*.{yml,yaml}` directly in that directory (flat) |
 | `actioneer audit PATH` / `actioneer update PATH` | same semantics |
 
 Paths are relative to cwd (`root`). Apply writes back using the same relative paths.
+Only repository discovery follows local calls. For `./tools/setup`, look for `tools/setup/action.yml`, then `action.yaml`.
+Follow nested calls within the repository and visit each manifest once, even if calls form a cycle.
+A local call itself is not a remote update target. Explicit file and directory arguments never expand this way.
 
 ## Shared types
 
@@ -170,7 +180,12 @@ One row per `uses:` reference:
 - Use `ActionReference::is_updatable()` to select actions and remote job-level workflow calls.
 - Select the highest eligible stable `v`-prefixed version. Ignore prereleases and build metadata for version increases.
 - For exact versions, `patch` keeps the same major and minor, `minor` keeps the major, and `major` allows any newer release.
-- For major-line pins, stay on the written major even with `--update major`.
+- In `sha` and `tag` modes, expand `v4` within major 4 and `v4.1` within minor 4.1. Do not guess an unknown baseline.
+- In `auto` mode, keep tags as tags and commit pins as full SHAs. A floating tag changes only when its written components change.
+  For example, `--update minor` can move `v4.1` to `v4.2` but leaves `v4` alone. `--update major` can move `v4` to `v5`.
+  Use the shorter tag only if it points to the selected commit and its own release meets the age and prerelease rules.
+  A missing tag, an offline cache miss for the alias, or a different commit selects the exact version instead.
+  A GitHub server error still blocks the update. If only a higher update level permits a new line, report `UpdateBlockedByConfig`.
 - Exclude releases younger than `min_release_age`. Never use a mismatched SHA comment as a baseline for a version increase.
 - In SHA mode, convert an eligible current tag or verified short SHA even without a newer release.
 - Skip plans that change neither the pin nor the comment.
@@ -182,7 +197,8 @@ It rereads each file and makes sure that each target is still a `uses:` value in
 The line number, value, and trimmed comment must match the scan. Duplicate claims on a line fail.
 A dry run performs the same comparisons without writing any files.
 
-SHA mode writes `@<sha> # <version>`. Tag mode writes `@<tag>` and updates a comment only if one exists.
+SHA mode writes `@<sha> # <version>`. Tag mode writes `@<tag>` and updates only a leading version in an existing comment.
+Replace the value and comment spans in the original line. Keep any note after the version, including its spacing.
 Apply keeps indentation, quotes, trailing whitespace, line endings, the final newline state, and file permissions.
 It writes a separate temporary file in the same directory and renames it over the original.
 A stale target does not prevent other valid targets from applying. There is no rollback across files.
@@ -204,5 +220,4 @@ Pressing `Enter` on an update applies the selected rows immediately. Apply failu
 
 ## Deferred
 
-- Async parallel GitHub fetches
 - Automatic retries after rate limits

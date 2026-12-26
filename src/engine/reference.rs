@@ -3,7 +3,61 @@
 //! [`parse_uses`] is the single entry point: it receives the raw string from a
 //! `uses:` key and returns a [`ParsedUses`] with all components split out.
 
+use semver::Version;
+
 use super::{PinKind, ReferenceKind};
+
+/// The written version, not a guess such as v4.0.0 for a moving v4 tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VersionPin {
+    Exact(Version),
+    Floating(VersionLine),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct VersionLine {
+    pub(crate) major: u64,
+    pub(crate) minor: Option<u64>,
+}
+
+impl VersionLine {
+    pub(crate) fn contains(self, version: &Version) -> bool {
+        self.major == version.major && self.minor.is_none_or(|m| m == version.minor)
+    }
+}
+
+/// The updater accepts stable, v-prefixed versions. A partial version names a moving line.
+pub(crate) fn classify_tag(tag: &str) -> VersionPin {
+    let Some(numbers) = tag.strip_prefix('v') else {
+        return VersionPin::Unknown;
+    };
+    if let Ok(version) = Version::parse(numbers) {
+        return if version.pre.is_empty() {
+            VersionPin::Exact(version)
+        } else {
+            VersionPin::Unknown
+        };
+    }
+    match parse_version_line(numbers) {
+        Some(line) => VersionPin::Floating(line),
+        None => VersionPin::Unknown,
+    }
+}
+
+pub(super) fn parse_version_line(numbers: &str) -> Option<VersionLine> {
+    if !numbers.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let (major, minor) = match numbers.split_once('.') {
+        Some((major, minor)) => (major, Some(minor.parse().ok()?)),
+        None => (numbers, None),
+    };
+    Some(VersionLine {
+        major: major.parse().ok()?,
+        minor,
+    })
+}
 
 /// The result of parsing a single raw `uses:` string.
 pub(super) struct ParsedUses {

@@ -13,6 +13,7 @@ artifacts/
 .env.*
 .DS_Store
 .idea/
+/.pi/todos/
 .vscode/
 *.swp
 *.swo

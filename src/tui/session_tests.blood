@@ -1,6 +1,6 @@
 namespace actioneer
 
-// Exercise the same raw-mode and alternate-screen transactions as select_updates.
+// Exercise the same raw-mode and alternate-screen transactions as interactive_update.
 // Linux PTYs let us fail writes without changing the test runner's terminal.
 priv fn tui_pty_master() -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     // O_NOCTTY prevents acquiring a controlling terminal.
@@ -68,7 +68,7 @@ test "explicit_restore_is_not_repeated_on_drop" {
         let host = tui_open_terminal(slave, slave)
         let active = host.is_tty()
         let raw = try tui_termios(slave)
-        let result = tui_restore_terminal(move host, .Ok([0]))
+        let result = tui_restore_terminal(move host, .Ok([0u64]))
         assert active
         assert raw is .Ok(settings) && settings != before
         assert result is .Ok(indices) && indices == [0]
@@ -100,12 +100,183 @@ test "restore_attempts_raw_cleanup_after_alternate_screen_error" {
         let entered = try tui_pty_output(peer)
         // Hang up only the output PTY: leaving the alternate screen now fails with EIO.
         std.os.close_quiet(std.os.from_raw(peer))
-        let result = tui_restore_terminal(move host, .Ok([0]))
+        let result = tui_restore_terminal(move host, .Ok([0u64]))
         assert active
         assert entered is .Ok(wire) && wire.starts_with("\x1b[?1049h")
         assert raw is .Ok(settings) && settings != before
         assert result is .Err(message) && message == "Terminal I/O error: ${std.os.EIO}"
         assert tui_termios(input)? == before
         assert std.os.term_exit_owns_out_fd(output) == 0
+    }
+}
+
+priv fn tui_queued_input(keys: str, move completed: Option<Result<Scan, str>>) -> Result<Option<InteractiveUpdate>, str>
+    needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.os.Errno, std.Malformed, NotFound } {
+    let master = tui_pty_master()?
+    defer std.os.close_quiet(std.os.from_raw(master))
+    let slave = tui_pty_slave(master, std.os.O_RDWR)?
+    defer std.os.close_quiet(std.os.from_raw(slave))
+    let before = tui_termios(slave)?
+    let scans = std.sync.Channel.new<Result<Scan, str>>(1)
+    defer std.sync.Channel.release(move scans)
+    if move completed is .Some(result) { assert scans.try_send(move result).is_ok() }
+    let host = tui_open_terminal(slave, slave)
+    let app = TuiApp {}
+    let sent = try std.os.write_raw_all(master, keys)
+    let decision = tui_session(mut host, mut app, scans)
+    let restored = tui_restore_terminal(move host, move decision)
+    assert sent.is_ok() && tui_termios(slave)? == before
+    let wire = tui_pty_output(master)?
+    assert wire.contains("scanning") && wire.ends_with("\x1b[?1049l")
+    tui_finish_update(move app, restored.value()?)
+}
+
+@target(os: "linux")
+test "tui quits a pending scan and delivers a completed scan before queued keys" {
+    provide { std.sys.Env.Empty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let cancelled = tui_queued_input("aj \rq", .None)?
+        assert cancelled.value()?.is_none()
+        let failed = tui_queued_input("q", .Some(.Err("bad workflow")))?
+        assert failed is .Err(message) && message == "scan failed: bad workflow"
+        // A resize and Enter can arrive in the same read. A tiny screen must not submit.
+        let resized = tui_queued_input("j \x1b[48;6;32;0;0t\rq", .Some(.Ok(tui_sample_report())))?
+        assert resized.value()?.is_none()
+        let submitted = tui_queued_input("j \rq", .Some(.Ok(tui_sample_report())))?
+        let update = submitted.value()?.get()?
+        assert update.selected == [0] && update.scan.audit.stats.planned == 1
+    }
+}
+
+test "tui redraws only changed frames and accepts repeats only for navigation" {
+    let app = tui_ready(tui_fleet(512))
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm", "", .None, .None), .Dark, 80, 24)
+    assert tui_present(mut screen, mut app) > 0
+    assert tui_test_keys(mut app, "kz").is_none()
+    for event in [
+        terminal.Event.Key { code: 'q', kind: terminal.KEY_RELEASE, mods: 0 },
+        terminal.Event.Key { code: 'j', kind: terminal.KEY_PRESS, mods: terminal.MOD_CTRL },
+        terminal.Event.Key { code: ' ', kind: terminal.KEY_REPEAT, mods: 0 },
+    ] { assert tui_event(mut app, event).is_none() }
+    assert !screen.stale(app.revision) && tui_present(mut screen, mut app) == 0
+    let before = std.perf.heap_allocs()
+    let exit = tui_event(mut app, .Key { code: 'j', kind: terminal.KEY_REPEAT, mods: 0 })
+    assert std.perf.heap_allocs() == before
+    assert exit.is_none() && app.list.focus == 1 && screen.stale(app.revision)
+    assert tui_present(mut screen, mut app) > 0
+    assert !screen.stale(app.revision)
+    screen.fit(31, 7)
+    assert tui_present(mut screen, mut app) > 0 && app.list.viewport == 0
+}
+
+test "tui spinner ticks send a diff and resizing redraws the scanning panel" {
+    let app = TuiApp {}
+    let screen = terminal.Screen.from_caps(terminal.caps_for("xterm", "", .None, .None), .Dark, 80, 24)
+    let initial = tui_present(mut screen, mut app)
+    assert terminal.cell_text(screen.grid, 3, 4) == "⠋"
+    tui_tick(mut app)
+    let tick = tui_present(mut screen, mut app)
+    assert tick > 0 && tick < initial
+    assert terminal.cell_text(screen.grid, 3, 4) == "⠙"
+    screen.fit(32, 7)
+    assert tui_present(mut screen, mut app) > 0
+    assert terminal.cell_text(screen.grid, 0, 1) == "⠙" && terminal.cell_text(screen.grid, 0, 2) == "R"
+    screen.fit(12, 4)
+    assert tui_present(mut screen, mut app) > 0
+    tui_tick(mut app)
+    assert tui_present(mut screen, mut app) == 0
+    assert terminal.cell_text(screen.grid, 0, 0) == "R"
+}
+
+// Synchronize with a visible frame rather than a guessed delay. On timeout
+// quit so a failed scan cannot strand the event loop in a test.
+priv fn tui_pty_send_after(master: i32, expected: str, keys: str) needs { std.os.Libc } {
+    let deadline = std.perf.now_ns() + 3_000_000_000
+    let wire = ""
+    while std.perf.now_ns() < deadline {
+        if std.os.term_poll(master, std.os.POLLIN, 100) <= 0 { continue }
+        wire.push(tui_pty_output(master) ?? "")
+        if wire.contains(expected) {
+            let _ = try std.os.write_raw_all(master, keys)
+            return
+        }
+    }
+    let _ = try std.os.write_raw_all(master, "q")
+}
+
+@target(os: "linux")
+test "tui background scan returns the original workspace and selection without writing" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed,
+        std.tasks.PoolTasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+    } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/cache")
+        let source = checkout_workflow("v4.1.0")
+        write_checkout_workflow(source)?
+        seed_scan_tag("actions/checkout", "v4.1.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        seed_scan_tag("actions/checkout", "v4.2.0", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        seed_scan_releases("actions/checkout", [
+            Release { tag_name: "v4.2.0", published_at: "2020-01-01T00:00:00Z", prerelease: false },
+        ])?
+        let invocation = Invocation { command: "update", config: Config { offline: true, pin: .Tag }, paths: [] }
+        let master = tui_pty_master()?
+        defer std.os.close_quiet(std.os.from_raw(master))
+        let slave = tui_pty_slave(master, std.os.O_RDWR)?
+        defer std.os.close_quiet(std.os.from_raw(slave))
+        let before = tui_termios(slave)?
+        let host = tui_open_terminal(slave, slave)
+        let outcome = scope {
+            let keys = fork { provide { std.os.Libc } { tui_pty_send_after(master, "actions/checkout", "j \rq") } }
+            let result = tui_update_on(move host, invocation)
+            std.tasks.Task.join_ok(move keys)
+            result
+        }
+        assert tui_termios(slave)? == before
+        let update = outcome.value()?.get()?
+        assert update.selected == [0] && update.scan.audit.stats.planned == 1
+        assert update.scan.audit.workflows[0].path == ".github/workflows/ci.yml"
+        assert update.scan.rows[0].reference.line == .Some(7) && update.scan.rows[0].to_label == "v4.2.0"
+        assert std.sys.Fs.read_text(".github/workflows/ci.yml")? == source
+    }
+}
+
+// Block at a cancellation point to distinguish cancelling the scan from
+// merely discarding its eventual result.
+priv layer TuiBlockedWorkflow(stopped: std.sync.Channel<bool>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let gate = std.sync.Channel.new<bool>(1)
+        let _ = gate.recv_timeout(3_000_000_000)
+        std.sync.Channel.release(move gate)
+        let _ = stopped.try_send(std.tasks.scope_cancelled())
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+@target(os: "linux")
+test "tui quitting while a workflow is being read cancels the worker and restores the terminal" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed,
+        std.tasks.PoolTasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+    } {
+        std.sys.write_text("ci.yml", "jobs: {}\n")?
+        let invocation = Invocation { command: "update", config: Config { offline: true }, paths: ["ci.yml"] }
+        let master = tui_pty_master()?
+        defer std.os.close_quiet(std.os.from_raw(master))
+        let slave = tui_pty_slave(master, std.os.O_RDWR)?
+        defer std.os.close_quiet(std.os.from_raw(slave))
+        let before = tui_termios(slave)?
+        let stopped = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move stopped)
+        let result = scope {
+            let keys = fork { provide { std.os.Libc } { tui_pty_send_after(master, "⠙", "q") } }
+            let outcome = provide { TuiBlockedWorkflow(stopped) } {
+                tui_update_on(tui_open_terminal(slave, slave), invocation)
+            }
+            std.tasks.Task.join_ok(move keys)
+            outcome
+        }
+        assert result.value()?.is_none()
+        assert stopped.try_recv() is .Ok(true)
+        assert tui_termios(slave)? == before
     }
 }

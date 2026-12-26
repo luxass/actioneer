@@ -1,10 +1,20 @@
 namespace actioneer
 
-test "spinner_cycles" {
-    let tick: u64 = 0
-    let first = tui_spinner_frame(tick)
-    for i in 0..10 { tick += 1 }
-    assert tui_spinner_frame(tick) == first
+priv fn tui_test_keys(mut app: TuiApp, keys: str) -> Option<TuiExit> {
+    let decoder = terminal.decoder()
+    loop {
+        let event = terminal.next_event(keys, mut decoder, true)
+        if event is .None { return .None }
+        if tui_event(mut app, event) is .Some(exit) { return .Some(exit) }
+    }
+}
+
+priv fn tui_ready(move scan: Scan) -> TuiApp {
+    let app = TuiApp {}
+    tui_finish_scan(mut app, .Ok(move scan))
+    let grid = terminal.new_grid(80, 24)
+    tui_draw(mut grid, mut app)
+    app
 }
 
 priv fn tui_action_row(path: str, line: u64, action: str, from: str, to: str) -> Row {
@@ -18,49 +28,7 @@ priv fn tui_action_row(path: str, line: u64, action: str, from: str, to: str) ->
     update_row(path, reference, plan, Config { pin: .Tag })
 }
 
-priv fn tui_press(mut state: TuiSelector, rows: Vec<Row>, key: str) -> TuiDecision {
-    let decoder = terminal.decoder()
-    tui_event(mut state, rows, terminal.next_event(key, mut decoder, true))
-}
-
-test "toggle_and_select_all_none" {
-    let rows: Vec<Row> = [
-        tui_action_row("ci.yml", 10, "actions/checkout@v4", "v4", "v4.2.0"),
-        tui_action_row("ci.yml", 11, "actions/setup-node@v4", "v4", "v4.1.0"),
-    ]
-    let state = TuiSelector {}
-    let _ = state.selected.insert(0)
-    let _ = state.selected.insert(1)
-    tui_rebuild(mut state, rows)
-    state.focus = 1
-    let _ = tui_press(mut state, rows, " ")
-    assert state.selected.len() == 1
-    assert state.selected.contains(1)
-    let _ = tui_press(mut state, rows, "a")
-    assert state.selected.len() == 2
-    let _ = tui_press(mut state, rows, "n")
-    assert state.selected.is_empty()
-    assert tui_press(mut state, rows, "\r") is .Continue
-    assert state.prompt
-    let grid = terminal.new_grid(100, 24)
-    tui_draw(mut grid, mut state, rows)
-    let banner = ""
-    for x in 5..grid.cols - 3 { banner.push(terminal.cell_text(grid, x, 4)) }
-    assert banner.trim() == "ℹ Select at least one update (Space to toggle)."
-}
-
-test "toggle_header_collapses_group" {
-    let rows: Vec<Row> = [tui_action_row("ci.yml", 10, "actions/checkout@v4", "v4", "v4.2.0")]
-    let state = TuiSelector {}
-    tui_rebuild(mut state, rows)
-    assert state.lines.len() == 2 && state.lines[1].group_size == 0
-    state.focus = 0
-    let _ = tui_press(mut state, rows, " ")
-    assert state.collapsed.contains(0)
-    assert state.lines.len() == 1 && state.lines[0].group_size == 1
-}
-
-// record_reference builds the audit report and the TUI input in the same pass.
+// Exercise the same projection from reference assessments as scan_workspace.
 priv fn tui_sample_report() -> Scan {
     let scan = Scan {}
     let workflow = WorkflowReport { path: ".github/workflows/ci.yml", name: .Some("CI") }
@@ -100,15 +68,64 @@ priv fn tui_record_setup_node(mut scan: Scan, mut workflow: WorkflowReport, step
     record_reference(mut scan, mut workflow, reference, move assessment, Config { pin: .Tag })
 }
 
+priv fn tui_sample_groups() -> TuiApp {
+    tui_ready(Scan { rows: [
+        tui_action_row("main.yml", 1, "actions/checkout@v4", "v4", "v4.2.0"),
+        tui_action_row("main.yml", 2, "actions/setup-go@v5", "v5", "v5.2.0"),
+        tui_action_row("pr.yml", 3, "azure/setup-helm@v4", "v4", "v4.2.0"),
+    ] })
+}
+
+test "quit_keys_work_before_the_scan_finishes" {
+    for key in ["q", "\x1b", "\x03"] {
+        let app = TuiApp {}
+        assert tui_test_keys(mut app, "aj \r").is_none()
+        assert app.list.selected.is_empty()
+        let exit = tui_test_keys(mut app, key).get()?
+        assert exit == .Cancel
+        assert tui_finish_update(move app, exit).value()?.is_none()
+    }
+}
+
+test "spinner_cycles" {
+    let app = TuiApp {}
+    for frame in ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋"] {
+        assert tui_screen(mut app, 40, 8).contains("$frame  scanning workflows")
+        tui_tick(mut app)
+    }
+}
+
+test "toggle_and_select_all_none" {
+    let app = tui_sample_groups()
+    assert tui_test_keys(mut app, "j j ").is_none()
+    assert app.list.selected.len() == 2
+    assert tui_test_keys(mut app, "k ").is_none()
+    assert app.list.selected.len() == 1 && app.list.selected.contains(1)
+    assert tui_test_keys(mut app, "a").is_none()
+    assert app.list.selected.len() == 3
+    assert tui_test_keys(mut app, "n\r").is_none()
+    assert app.list.selected.is_empty()
+    assert tui_screen(mut app, 100, 24).contains("Select at least one update.")
+    assert tui_test_keys(mut app, "k").is_none()
+    assert !app.list.prompt
+}
+
+test "toggle_header_collapses_group" {
+    let app = tui_sample_groups()
+    assert tui_test_keys(mut app, " ").is_none()
+    assert app.list.collapsed.contains(0)
+    assert app.list.lines == [.Header { first: 0, count: 2 }, .Spacer, .Header { first: 2, count: 1 }, .Action(2)]
+    assert tui_test_keys(mut app, "\r").is_none()
+    assert app.list.lines.len() == 6 && app.list.focus == 0
+}
+
 test "from_report_starts_unselected" {
-    let scan = tui_sample_report()
-    let state = TuiSelector {}
-    tui_rebuild(mut state, scan.rows)
-    assert state.lines.len() == 2
-    assert state.lines[0].group_size == 1
-    let item = state.lines[1]
-    assert item.group_size == 0 && !state.selected.contains(item.index)
-    assert scan.rows[item.index].to_label == "v4.2.0"
+    let app = tui_ready(tui_sample_report())
+    assert app.list.lines == [.Header { first: 0, count: 1 }, .Action(0)]
+    assert app.list.selected.is_empty()
+    let text = tui_screen(mut app, 80, 24)
+    assert text.contains("[ ] actions/checkout") && !text.contains("@v4")
+    assert text.contains("v4.2.0") && text.contains("0/1 selected")
 }
 
 test "from_report_merges_items_in_same_workflow" {
@@ -116,12 +133,10 @@ test "from_report_merges_items_in_same_workflow" {
     let workflow = scan.audit.workflows.pop()?
     tui_record_setup_node(mut scan, mut workflow, 1, 12)
     scan.audit.workflows.push(move workflow)
-    let state = TuiSelector {}
-    tui_rebuild(mut state, scan.rows)
-    assert state.lines.len() == 3
-    assert state.lines[0].group_size == 2
-    assert state.lines[1].group_size == 0 && state.lines[1].index == 0
-    assert state.lines[2].group_size == 0 && state.lines[2].index == 1
+    let app = tui_ready(move scan)
+    assert app.list.lines == [.Header { first: 0, count: 2 }, .Action(0), .Action(1)]
+    assert tui_test_keys(mut app, "jj").is_none()
+    assert tui_screen(mut app, 80, 24).contains("ci.yml:12")
 }
 
 test "from_report_splits_different_workflows" {
@@ -129,52 +144,83 @@ test "from_report_splits_different_workflows" {
     let workflow = WorkflowReport { path: ".github/workflows/lint.yml", name: .Some("Lint") }
     tui_record_setup_node(mut scan, mut workflow, 0, 5)
     scan.audit.workflows.push(move workflow)
-    let state = TuiSelector {}
-    tui_rebuild(mut state, scan.rows)
-    assert state.lines.len() == 4
-    assert state.lines[0].group_size == 1 && state.lines[0].index == 0
-    assert state.lines[2].group_size == 1 && state.lines[2].index == 1
-}
-
-priv fn tui_sample_groups() -> TuiSelector {
-    let rows: Vec<Row> = [
-        tui_action_row("main.yml", 1, "actions/checkout@v4", "v4", "v4.2.0"),
-        tui_action_row("main.yml", 2, "actions/setup-go@v5", "v5", "v5.2.0"),
-        tui_action_row("pr.yml", 3, "azure/setup-helm@v4", "v4", "v4.2.0"),
-    ]
-    let state = TuiSelector {}
-    let _ = state.collapsed.insert(2)
-    tui_rebuild(mut state, rows)
-    state
+    let app = tui_ready(move scan)
+    assert app.list.lines == [.Header { first: 0, count: 1 }, .Action(0), .Spacer, .Header { first: 1, count: 1 }, .Action(1)]
 }
 
 test "rebuild_inserts_spacer_and_hides_collapsed_actions" {
-    let view = tui_sample_groups()
-    // Offsets 1, 4 and 5 are spacers. Headers point at the first row in their group.
-    assert view.lines.len() == 4
-    let header = view.lines[0]
-    assert header.offset == 0 && header.index == 0 && header.group_size == 2
-    let checkout = view.lines[1]
-    assert checkout.offset == 2 && checkout.index == 0 && checkout.group_size == 0
-    let setup_go = view.lines[2]
-    assert setup_go.offset == 3 && setup_go.index == 1 && setup_go.group_size == 0
-    let collapsed = view.lines[3]
-    assert collapsed.offset == 6 && collapsed.index == 2 && collapsed.group_size == 1
+    let app = tui_sample_groups()
+    assert tui_test_keys(mut app, "jjj ").is_none()
+    assert app.list.lines == [.Header { first: 0, count: 2 }, .Action(0), .Action(1), .Spacer, .Header { first: 2, count: 1 }]
+    assert app.list.focus == 4
+}
+
+test "focus_skips_spacers_in_both_directions" {
+    let app = tui_sample_groups()
+    tui_set_viewport(mut app.list, 2)
+    tui_focus_row(mut app.list, 3)
+    assert app.list.focus == 4 && app.list.scroll == 3
+    tui_focus_row(mut app.list, 3)
+    assert app.list.focus == 2 && app.list.scroll == 2
 }
 
 test "focusable_skips_spacers" {
-    let view = tui_sample_groups()
-    assert !view.lines.is_empty()
-    assert view.lines[0].offset == 0
-    let offsets: Vec<u64> = []
-    for line in view.lines { offsets.push(line.offset) }
-    assert offsets == [0, 2, 3, 6]
+    let app = tui_sample_groups()
+    for expected in [1u64, 2, 4, 5] {
+        assert tui_test_keys(mut app, "j").is_none()
+        assert app.list.focus == expected
+    }
+    for expected in [4u64, 2, 1, 0] {
+        assert tui_test_keys(mut app, "k").is_none()
+        assert app.list.focus == expected
+    }
 }
 
 test "move_focus_clamps_at_bounds" {
-    let focusable: Vec<TuiLine> = [
-        TuiLine { offset: 0, index: 0 }, TuiLine { offset: 2, index: 1 }, TuiLine { offset: 4, index: 2 },
-    ]
-    assert tui_move_focus(focusable, 0, -1) == 0
-    assert tui_move_focus(focusable, 2, 1) == 2
+    let app = tui_sample_groups()
+    assert tui_test_keys(mut app, "k\x1b[5~").is_none()
+    assert app.list.focus == 0
+    assert tui_test_keys(mut app, "\x1b[6~j").is_none()
+    assert app.list.focus == app.list.lines.len() - 1
+}
+
+test "tui groups contiguous workflows and skips spacer lines" {
+    let app = tui_sample_groups()
+    assert app.list.lines.len() == 6 && app.list.lines[3] == .Spacer
+    assert tui_test_keys(mut app, "k\r").is_none()
+    assert app.list.lines.len() == 4 && app.list.lines[1] == .Spacer
+    assert tui_test_keys(mut app, " jj\x1b[Bjj").is_none()
+    assert app.list.focus == 5
+    assert tui_test_keys(mut app, "\x1b[A").is_none()
+    assert app.list.focus == 4
+}
+
+test "tui submits original indices including folded selections in scan order" {
+    let app = tui_sample_groups()
+    assert tui_test_keys(mut app, "j\r").is_none()
+    assert app.list.prompt
+    let exit = tui_test_keys(mut app, "jjj kkk k jj\r").get()?
+    assert exit == .Submit
+    let update = tui_finish_update(move app, exit).value()?.get()?
+    assert update.selected == [0, 2]
+    assert update.scan.rows.len() == 3
+    assert update.scan.rows[2].reference.line == .Some(3)
+}
+
+test "tui all and none include collapsed updates and quit never submits" {
+    let app = tui_sample_groups()
+    assert tui_test_keys(mut app, " a").is_none()
+    assert app.list.selected.len() == 3
+    assert tui_test_keys(mut app, "n").is_none()
+    assert app.list.selected.is_empty()
+    assert tui_test_keys(mut app, "aq") == .Some(.Cancel)
+    assert tui_test_keys(mut app, "\x03") == .Some(.Cancel)
+    assert tui_test_keys(mut app, "\x1b") == .Some(.Cancel)
+    assert tui_finish_update(move app, .Cancel).value()?.is_none()
+}
+
+test "tui ignores commands inside bracketed paste" {
+    let app = tui_sample_groups()
+    assert tui_test_keys(mut app, "\x1b[200~aj\rq\x1b[201~").is_none()
+    assert app.list.selected.is_empty() && app.list.focus == 0
 }

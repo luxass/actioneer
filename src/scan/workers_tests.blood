@@ -1,0 +1,61 @@
+namespace actioneer
+
+test "repository_requests_overlap_but_results_keep_workflow_order" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        let source = "jobs:\n  build:\n    steps:\n      - uses: Org/Other@v4.1.0\n      - uses: org/tools@v4.1.0\n      - uses: org/other@v4.1.0\n"
+        let dir = fleet_workspace(2, source)?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let routes = fleet_routes()?
+        for route in fleet_routes()? {
+            routes.push(MockRoute { path: route.path.replace("org/tools", "Org/Other"), body: route.body.clone() })
+        }
+        let actions: Vec<str> = ["Org/Other@v4.1.0", "org/tools@v4.1.0", "org/other@v4.1.0"]
+        provide { std.sys.Env.Overlay(github_fixture_env("$root/cache")?) } {
+            with_mock_github(routes, { url =>
+                let config = Config { github_api: .Some(url.clone()) }
+                let scan = scan_workspace(Invocation { command: "update", config, paths: ["$root/.github/workflows"] }).value()?
+                assert scan.audit.stats.planned == 6
+                for i in 0..6 {
+                    assert scan.rows[i].path == "$root/${fleet_path(i / 3)}"
+                    assert scan.rows[i].reference.raw == actions[i % 3]
+                    assert scan.rows[i].reference.line == .Some(4 + i % 3)
+                }
+            }, first_batch: 2)?
+        }
+        let offline = fleet_cli(root, ["update"], 0)?
+        assert offline.len() == 6
+        for i in 0..6 {
+            let row = offline.at(i)?
+            assert issue_field(row, "action") == actions[i % 3]
+            assert row.get("line")?.as_u64() == .Some(4 + i % 3)
+        }
+    }
+}
+
+test "a_rate_limit_stops_queued_repositories_but_not_the_next_scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let source = "jobs:\n  build:\n    steps:\n"
+        let routes: Vec<MockRoute> = []
+        for id in 0..12 {
+            source.push("      - uses: org/tool-$id@v1\n")
+            routes.push(MockRoute { path: "/repos/org/tool-$id/git/ref/tags/v1", status: 429, body: "rate limited" })
+        }
+        let dir = fleet_workspace(1, source)?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let expected = routes.slice(0, 5).map { route => route.path.clone() }
+        provide { std.sys.Env.Overlay(github_fixture_env("$root/cache")?) } {
+            let requests = std.sync.Mutex.new<Vec<str>>([])
+            defer { let _ = std.sync.Mutex.into_inner(move requests) }
+            with_mock_github(routes, { url =>
+                let config = Config { github_api: .Some(url.clone()) }
+                let invocation = Invocation { command: "update", config, paths: ["$root/.github/workflows"] }
+                assert scan_workspace(invocation).error()?.ends_with("GitHub API rate limit exceeded")
+                assert_mock_requests(requests, expected.slice(0, 4))
+                std.sys.write_text("$root/$FLEET_FIRST", "jobs:\n  build:\n    steps:\n      - uses: org/tool-4@v1\n")?
+                assert scan_workspace(invocation).error()?.ends_with("GitHub API rate limit exceeded")
+            }, first_batch: 4, expected: .Some(expected), requests: .Some(requests))?
+        }
+    }
+}

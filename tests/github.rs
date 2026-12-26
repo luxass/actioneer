@@ -1,10 +1,14 @@
 //! Integration tests for GitHub resolution, caching, and fixtures.
 
+#[path = "support/github.rs"]
+mod mock;
+
 use actioneer::{
     cache::resolve_cache_dir_with,
     config::ActioneerConfig,
     github::{CacheEntry, GitHubClient, GitHubError, RefKind, ResolvedRef},
 };
+use mock::MockGitHub;
 use tempfile::TempDir;
 
 // --- Helpers ---
@@ -295,95 +299,196 @@ fn error_http_without_message_display() {
     assert_eq!(e.to_string(), "GitHub API error (HTTP 503)");
 }
 
-// --- Fixture JSON deserialization ---
-//
-// These tests verify that our internal serde types (GitRefResponse, etc.) match
-// the shape of the real GitHub API responses stored in testdata/github/.
+const LIGHTWEIGHT: &str = include_str!("../testdata/github/git_ref_tag_lightweight.json");
+const ANNOTATED: &str = include_str!("../testdata/github/git_ref_tag_annotated.json");
+const DEREF: &str = include_str!("../testdata/github/git_tag_annotated_deref.json");
+const BRANCH: &str = include_str!("../testdata/github/git_ref_branch_main.json");
+const RELEASES: &str = include_str!("../testdata/github/releases_checkout.json");
 
-fn fixture(name: &str) -> String {
-    let path = format!("{}/testdata/github/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
+#[test]
+fn real_http_client_resolves_lightweight_annotated_branch_and_abbreviated_pins() {
+    let tag = "/repos/actions/checkout/git/ref/tags/v4";
+    let annotated = "/repos/example/repo/git/ref/tags/v1.0.0";
+    let deref = "/repos/example/repo/git/tags/aabbccdd11223344556677889900aabbccdd1122";
+    let branch = "/repos/actions/checkout/git/ref/heads/main";
+    let commit = "/repos/actions/checkout/commits/a81bbbf";
+    let server = MockGitHub::serve(&[
+        (tag, 200, LIGHTWEIGHT),
+        (annotated, 200, ANNOTATED),
+        (deref, 200, DEREF),
+        (branch, 200, BRANCH),
+        (
+            commit,
+            200,
+            r#"{"sha":"a81bbbf8298c0fa03ea29cdc473d45769f953675"}"#,
+        ),
+    ]);
+    let (dir, client) = no_cache_client();
+    let client = client.with_base_url(format!("{}/", server.url()));
+    let current = client.resolve_ref("actions", "checkout", "v4").unwrap();
+    assert_eq!(current.sha, "a81bbbf8298c0fa03ea29cdc473d45769f953675");
+    assert_eq!(current.ref_kind, RefKind::Tag);
+    let short = client
+        .resolve_ref("actions", "checkout", "a81bbbf")
+        .unwrap();
+    assert_eq!(short.sha, current.sha);
+    assert_eq!(short.ref_kind, RefKind::Sha);
+    let main = client.resolve_ref("actions", "checkout", "main").unwrap();
+    assert_eq!(main.sha, "b4ffde65f46336ab88eb53be808477a3936bae11");
+    assert_eq!(main.ref_kind, RefKind::Branch);
+    let release = client.resolve_ref("example", "repo", "v1.0.0").unwrap();
+    assert_eq!(release.sha, "deadbeefdeadbeefdeadbeefdeadbeef12345678");
+    server.assert_requests(&[tag, annotated, deref, branch, commit]);
+    assert!(!dir.path().join("github").exists());
 }
 
 #[test]
-fn fixture_git_ref_tag_lightweight_sha() {
-    #[derive(serde::Deserialize)]
-    struct GitRefResponse {
-        object: GitRefObject,
+fn branch_names_have_distinct_request_paths_and_offline_cache_entries() {
+    let dir = TempDir::new().unwrap();
+    let paths = [
+        "/repos/o/r/git/ref/heads/release/v1",
+        "/repos/o/r/git/ref/heads/release%252Fv1",
+        "/repos/o/r/git/ref/heads/fix/%E7%95%8C%2312",
+    ];
+    let server = MockGitHub::serve(&[
+        (paths[0], 200, BRANCH),
+        (paths[1], 200, LIGHTWEIGHT),
+        (paths[2], 200, BRANCH),
+    ]);
+    let cache = resolve_cache_dir_with(dir.path().to_str());
+    let online = GitHubClient::new(&Default::default(), cache).with_base_url(server.url());
+    for client in [online, offline_client(&dir)] {
+        let resolve = |pin| client.resolve_ref("o", "r", pin).unwrap().sha;
+        assert_eq!(
+            resolve("release/v1"),
+            "b4ffde65f46336ab88eb53be808477a3936bae11"
+        );
+        assert_eq!(
+            resolve("release%2Fv1"),
+            "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        );
+        assert_eq!(
+            resolve("fix/界#12"),
+            "b4ffde65f46336ab88eb53be808477a3936bae11"
+        );
     }
-    #[derive(serde::Deserialize)]
-    struct GitRefObject {
-        sha: String,
-        #[serde(rename = "type")]
-        kind: String,
-    }
-
-    let resp: GitRefResponse =
-        serde_json::from_str(&fixture("git_ref_tag_lightweight.json")).unwrap();
-    assert_eq!(resp.object.sha, "a81bbbf8298c0fa03ea29cdc473d45769f953675");
-    assert_eq!(resp.object.kind, "commit");
+    server.assert_requests(&paths);
 }
 
 #[test]
-fn fixture_git_ref_tag_annotated_type() {
-    #[derive(serde::Deserialize)]
-    struct GitRefResponse {
-        object: GitRefObject,
-    }
-    #[derive(serde::Deserialize)]
-    struct GitRefObject {
-        #[serde(rename = "type")]
-        kind: String,
-    }
-
-    let resp: GitRefResponse =
-        serde_json::from_str(&fixture("git_ref_tag_annotated.json")).unwrap();
-    assert_eq!(
-        resp.object.kind, "tag",
-        "annotated tag object type must be 'tag'"
+fn http_errors_and_invalid_git_objects_cannot_be_cached_as_commit_pins() {
+    let server = MockGitHub::serve(&[
+        ("/repos/o/r/git/ref/tags/v1", 403, "private"),
+        ("/repos/o/r/git/ref/tags/v2", 429, "private"),
+        ("/repos/o/r/git/ref/tags/v3", 503, "private"),
+        ("/repos/o/r/git/ref/tags/v4", 200, "not-json"),
+        (
+            "/repos/o/r/git/ref/tags/v5",
+            200,
+            r#"{"object":{"sha":"incomplete","type":"commit"}}"#,
+        ),
+        (
+            "/repos/o/r/git/ref/tags/v6",
+            200,
+            &LIGHTWEIGHT.replace("\"commit\"", "\"tree\""),
+        ),
+        (
+            "/repos/o/r/commits/1234567",
+            200,
+            r#"{"sha":"a81bbbf8298c0fa03ea29cdc473d45769f953675"}"#,
+        ),
+    ]);
+    let dir = TempDir::new().unwrap();
+    let cache = resolve_cache_dir_with(dir.path().to_str());
+    let client = GitHubClient::new(&Default::default(), cache).with_base_url(server.url());
+    let lookup = |pin| client.resolve_ref("o", "r", pin).unwrap_err();
+    assert!(matches!(lookup("v1"), GitHubError::RateLimited));
+    assert!(matches!(lookup("v2"), GitHubError::RateLimited));
+    assert!(
+        matches!(lookup("v3"), GitHubError::Http { status: 503, message } if message.is_empty())
     );
+    assert!(matches!(lookup("v4"), GitHubError::Json(_)));
+    for pin in ["v5", "v6", "1234567"] {
+        assert!(
+            matches!(lookup(pin), GitHubError::InvalidData(_)),
+            "invalid pin: {pin}"
+        );
+    }
+    assert!(matches!(lookup("v99"), GitHubError::NotFound { git_ref, .. } if git_ref == "v99"));
+    assert!(!dir.path().join("github").exists());
 }
 
 #[test]
-fn fixture_git_tag_annotated_deref_commit_sha() {
-    #[derive(serde::Deserialize)]
-    struct GitTagResponse {
-        object: GitTagInner,
-    }
-    #[derive(serde::Deserialize)]
-    struct GitTagInner {
-        sha: String,
-    }
-
-    let resp: GitTagResponse =
-        serde_json::from_str(&fixture("git_tag_annotated_deref.json")).unwrap();
-    assert_eq!(resp.object.sha, "deadbeefdeadbeefdeadbeefdeadbeef12345678");
+fn releases_use_raw_page_size_before_filtering_unpublished_entries() {
+    let first = "/repos/o/r/releases?per_page=100&page=1";
+    let second = "/repos/o/r/releases?per_page=100&page=2";
+    let unpublished =
+        serde_json::json!({"tag_name":"v5.0.0", "published_at":null, "prerelease":false});
+    let page = serde_json::to_string(&vec![unpublished; 100]).unwrap();
+    let server = MockGitHub::serve(&[(first, 200, &page), (second, 200, RELEASES)]);
+    let client = GitHubClient::new(&Default::default(), None).with_base_url(server.url());
+    let releases = client.list_releases("o", "r").unwrap();
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[1].tag_name, "v4.2.0");
+    server.assert_requests(&[first, second]);
 }
 
 #[test]
-fn fixture_git_ref_branch_main_sha() {
-    #[derive(serde::Deserialize)]
-    struct GitRefResponse {
-        object: GitRefObject,
-    }
-    #[derive(serde::Deserialize)]
-    struct GitRefObject {
-        sha: String,
-    }
+fn online_refreshes_expired_refs_and_releases_but_offline_reuses_them() {
+    let dir = TempDir::new().unwrap();
+    let old = CacheEntry {
+        sha: "a".repeat(40),
+        ref_kind: "tag".into(),
+        published_at: None,
+        fetched_at: 1,
+    };
+    seed_cache(&dir, "o", "r", "tags", "v4", &old);
+    let releases = dir.path().join("github/o/r/releases");
+    std::fs::create_dir_all(&releases).unwrap();
+    std::fs::write(
+        releases.join("index.json"),
+        r#"{"releases":[],"fetched_at":1}"#,
+    )
+    .unwrap();
+    let offline = offline_client(&dir);
+    assert_eq!(offline.resolve_ref("o", "r", "v4").unwrap().sha, old.sha);
+    assert!(offline.list_releases("o", "r").unwrap().is_empty());
 
-    let resp: GitRefResponse = serde_json::from_str(&fixture("git_ref_branch_main.json")).unwrap();
-    assert_eq!(resp.object.sha, "b4ffde65f46336ab88eb53be808477a3936bae11");
-}
+    let tag = "/repos/o/r/git/ref/tags/v4";
+    let index = "/repos/o/r/releases?per_page=100&page=1";
+    // A failed refresh must neither serve stale data online nor destroy a usable offline copy.
+    let failed = MockGitHub::serve(&[(tag, 503, "down"), (index, 503, "down")]);
+    let refresh = GitHubClient::new(
+        &Default::default(),
+        resolve_cache_dir_with(dir.path().to_str()),
+    )
+    .with_base_url(failed.url());
+    assert!(matches!(
+        refresh.resolve_ref("o", "r", "v4"),
+        Err(GitHubError::Http { status: 503, .. })
+    ));
+    assert!(matches!(
+        refresh.list_releases("o", "r"),
+        Err(GitHubError::Http { status: 503, .. })
+    ));
+    failed.assert_requests(&[tag, index]);
+    assert_eq!(offline.resolve_ref("o", "r", "v4").unwrap().sha, old.sha);
+    assert!(offline.list_releases("o", "r").unwrap().is_empty());
 
-#[test]
-fn fixture_release_published_at() {
-    #[derive(serde::Deserialize)]
-    struct ReleaseResponse {
-        published_at: Option<String>,
+    let server = MockGitHub::serve(&[(tag, 200, LIGHTWEIGHT), (index, 200, RELEASES)]);
+    let online = GitHubClient::new(
+        &Default::default(),
+        resolve_cache_dir_with(dir.path().to_str()),
+    )
+    .with_base_url(server.url());
+    for client in [&online, &online, &offline] {
+        assert_eq!(
+            client.resolve_ref("o", "r", "v4").unwrap().sha,
+            "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+        );
+        assert_eq!(client.list_releases("o", "r").unwrap().len(), 2);
     }
-
-    let resp: ReleaseResponse = serde_json::from_str(&fixture("release_v4.json")).unwrap();
-    assert_eq!(resp.published_at.as_deref(), Some("2023-10-16T17:17:35Z"));
+    server.assert_requests(&[tag, index]);
 }
 
 // --- Releases list cache ---

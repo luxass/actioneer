@@ -364,7 +364,7 @@ fn safe_resolution_failure_reason(error: &GitHubError) -> &'static str {
         GitHubError::NotFound { .. } => "tag not found on GitHub",
         GitHubError::CacheRead(_) => "cache read failed",
         GitHubError::CacheWrite(_) => "cache write failed",
-        GitHubError::Json(_) => "invalid cached or GitHub response",
+        GitHubError::Json(_) | GitHubError::InvalidData(_) => "invalid cached or GitHub response",
         GitHubError::Transport(_) => "GitHub transport failed",
     }
 }

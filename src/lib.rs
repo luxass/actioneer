@@ -5,6 +5,7 @@
 //! apply, and [`tui`] output.
 
 mod ansi;
+mod atomic_write;
 /// Cache-directory resolution.
 pub mod cache;
 /// Command-line argument types.

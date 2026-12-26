@@ -8,8 +8,8 @@
 //!
 //! | `offline` | `no_cache` | Behaviour |
 //! |-----------|-----------|-----------|
-//! | `false`   | `false`   | Read cache first; fetch on miss, write back |
-//! | `true`    | `false`   | Cache read only; [`GitHubError::Offline`] on miss |
+//! | `false`   | `false`   | Use entries under one hour old. Fetch and cache on miss or expiry. |
+//! | `true`    | `false`   | Read even expired entries. Return [`GitHubError::Offline`] on miss. |
 //! | `false`   | `true`    | Network only; no cache reads or writes |
 //!
 //! # Usage
@@ -28,6 +28,8 @@
 
 mod cache;
 
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
@@ -44,17 +46,31 @@ pub enum RefKind {
     Tag,
     /// A branch name (e.g. `main`, `feature/foo`).
     Branch,
-    /// The input was already a full 40-character SHA — no lookup was performed.
+    /// A full commit SHA or a short SHA that GitHub expanded.
     Sha,
+}
+
+impl RefKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tag => "tag",
+            Self::Branch => "branch",
+            Self::Sha => "sha",
+        }
+    }
+
+    fn namespace(self) -> &'static str {
+        match self {
+            Self::Tag => "tags",
+            Self::Branch => "heads",
+            Self::Sha => "commits",
+        }
+    }
 }
 
 impl fmt::Display for RefKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tag => write!(f, "tag"),
-            Self::Branch => write!(f, "branch"),
-            Self::Sha => write!(f, "sha"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -112,7 +128,7 @@ pub enum GitHubError {
         owner: String,
         /// Repository name used by the failed request.
         repo: String,
-        /// Requested tag or branch; empty for repository-level requests.
+        /// Requested tag, branch, or short SHA. Empty for repository-level requests.
         git_ref: String,
     },
     /// Failed to read a cache entry from disk.
@@ -121,6 +137,8 @@ pub enum GitHubError {
     CacheWrite(io::Error),
     /// JSON (de)serialisation error.
     Json(serde_json::Error),
+    /// Unsafe request path or invalid ref data from GitHub or the cache.
+    InvalidData(&'static str),
     /// Low-level transport / TLS error from the HTTP client.
     Transport(String),
 }
@@ -144,6 +162,7 @@ impl fmt::Display for GitHubError {
             Self::CacheRead(e) => write!(f, "cache read error: {e}"),
             Self::CacheWrite(e) => write!(f, "cache write error: {e}"),
             Self::Json(e) => write!(f, "JSON error: {e}"),
+            Self::InvalidData(reason) => write!(f, "invalid GitHub data: {reason}"),
             Self::Transport(s) => write!(f, "transport error: {s}"),
         }
     }
@@ -165,9 +184,7 @@ impl From<serde_json::Error> for GitHubError {
     }
 }
 
-// --- Internal GitHub API response types ---
-
-/// `GET /repos/{owner}/{repo}/git/ref/{ref}` response.
+/// Both `git/ref/{ref}` and `git/tags/{sha}` return a target object.
 #[derive(Deserialize)]
 struct GitRefResponse {
     object: GitRefObject,
@@ -181,15 +198,9 @@ struct GitRefObject {
     kind: String,
 }
 
-/// `GET /repos/{owner}/{repo}/git/tags/{sha}` response (annotated-tag dereference).
+/// `GET /repos/{owner}/{repo}/commits/{short_sha}` response.
 #[derive(Deserialize)]
-struct GitTagResponse {
-    object: GitTagInner,
-}
-
-#[derive(Deserialize)]
-struct GitTagInner {
-    /// The commit SHA that the annotated tag points to.
+struct CommitResponse {
     sha: String,
 }
 
@@ -201,28 +212,48 @@ struct ReleaseListItem {
     prerelease: bool,
 }
 
-// --- Client ---
+#[derive(Clone)]
+enum ApiEndpoint {
+    GitHub(Arc<OnceLock<Option<String>>>),
+    Custom(String),
+}
+
+impl ApiEndpoint {
+    fn request_uri(&self, path: &str) -> Result<ureq::http::Uri, GitHubError> {
+        let base_url = match self {
+            Self::GitHub(_) => "https://api.github.com",
+            Self::Custom(url) => url.as_str(),
+        };
+        let uri = format!("{base_url}{path}")
+            .parse::<ureq::http::Uri>()
+            .map_err(|_| GitHubError::InvalidData("invalid API URL"))?;
+        // ureq converts URL credentials into a Basic authorization header.
+        if uri
+            .authority()
+            .is_some_and(|auth| auth.as_str().contains('@'))
+        {
+            return Err(GitHubError::InvalidData(
+                "credentials in the API URL are not allowed",
+            ));
+        }
+        Ok(uri)
+    }
+}
 
 /// A GitHub API client with configurable caching behaviour.
 ///
 /// Construct via [`GitHubClient::new`]. The underlying HTTP agent pools
 /// connections across calls and can be cheaply cloned.
 ///
-/// Authentication is resolved at construction time, in order:
-///
-/// 1. `GITHUB_TOKEN` environment variable (always preferred when set)
-/// 2. `gh auth token` when the GitHub CLI is installed and logged in
-/// 3. No token — requests proceed unauthenticated (60 req/hr GitHub limit)
-///
-/// The token, when present, is sent as a `Bearer` credential on API requests.
+/// The first request to `https://api.github.com` looks for `GITHUB_TOKEN`,
+/// then tries `gh auth token`. Clones share the result, even if neither source
+/// provides a token. Custom endpoints never use GitHub credentials.
 #[derive(Clone)]
 pub struct GitHubClient {
     agent: ureq::Agent,
     offline: bool,
-    no_cache: bool,
     cache: Option<CacheDir>,
-    token: Option<String>,
-    base_url: String,
+    endpoint: ApiEndpoint,
 }
 
 impl GitHubClient {
@@ -232,69 +263,82 @@ impl GitHubClient {
     pub fn new(config: &ActioneerConfig, cache: Option<CacheDir>) -> Self {
         Self::build(
             config.offline,
-            config.no_cache,
-            cache,
-            "https://api.github.com".to_string(),
+            cache.filter(|_| !config.no_cache),
+            ApiEndpoint::GitHub(Arc::default()),
         )
     }
 
-    /// Override the API base URL (useful for testing against a local fixture server).
-    ///
-    /// The URL must not have a trailing slash.
-    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.base_url = url.into();
-        self
+    /// Use a fixture server without GitHub credentials, environment proxies, or redirects.
+    /// The base URL can have a trailing slash.
+    pub fn with_base_url(self, url: impl Into<String>) -> Self {
+        Self::build(
+            self.offline,
+            self.cache,
+            ApiEndpoint::Custom(url.into().trim_end_matches('/').to_owned()),
+        )
     }
 
-    fn build(offline: bool, no_cache: bool, cache: Option<CacheDir>, base_url: String) -> Self {
+    fn build(offline: bool, cache: Option<CacheDir>, endpoint: ApiEndpoint) -> Self {
+        let mut config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false);
+        if matches!(endpoint, ApiEndpoint::Custom(_)) {
+            config = config.proxy(None).max_redirects(0);
+        }
         Self {
-            agent: ureq::Agent::new_with_defaults(),
+            agent: config.build().into(),
             offline,
-            no_cache,
             cache,
-            token: resolve_github_token(),
-            base_url,
+            endpoint,
         }
     }
 
     /// Resolve `git_ref` for `owner/repo` to a commit SHA.
     ///
-    /// Returns immediately for full 40-hex-char SHAs (no I/O). For tags the
-    /// `GET /repos/{owner}/{repo}/git/ref/tags/{tag}` endpoint is used, with
-    /// automatic dereferencing of annotated tags. This method does not fetch
-    /// release metadata; the scan layer enriches matching tags from
-    /// [`Self::list_releases`].
-    ///
-    /// # Cache policy
-    ///
-    /// | `offline` | `no_cache` | Behaviour |
-    /// |-----------|-----------|-----------|
-    /// | `false`   | `false`   | Read cache; fetch + write on miss |
-    /// | `true`    | `false`   | Cache read only; [`GitHubError::Offline`] on miss |
-    /// | `false`   | `true`    | Network only; no cache reads or writes |
+    /// Full SHAs need no I/O. Short SHAs (7 to 39 hex digits) use the commits API.
+    /// Tags and branches use the Git refs API, with one extra request for annotated
+    /// tags. The scan layer adds release dates from [`Self::list_releases`].
     pub fn resolve_ref(
         &self,
         owner: &str,
         repo: &str,
         git_ref: &str,
     ) -> Result<ResolvedRef, GitHubError> {
-        if is_full_sha(git_ref) {
+        validate_repository(owner, repo)?;
+        let ref_kind = classify_ref(git_ref);
+        if ref_kind == RefKind::Sha && git_ref.len() == 40 {
             return Ok(ResolvedRef {
                 sha: git_ref.to_string(),
-                ref_kind: RefKind::Sha,
+                ref_kind,
                 published_at: None,
             });
         }
 
-        let ref_kind = classify_ref(git_ref);
-
-        if !self.no_cache
-            && let Some(entry) = self.read_cached(owner, repo, git_ref, ref_kind)?
+        if git_ref.contains(['\\', ':'])
+            || git_ref
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
         {
-            let resolved_kind = entry.ref_kind();
+            return Err(GitHubError::InvalidData("unsafe ref path"));
+        }
+        let prefix = (ref_kind == RefKind::Sha).then_some(git_ref);
+        let path = self
+            .cache
+            .as_ref()
+            .map(|cache| cache::ref_path(cache, owner, repo, ref_kind.namespace(), git_ref));
+        if let Some(path) = &path
+            && let Some(entry) = cache::read_entry::<CacheEntry>(path)?
+            && cache::is_usable(entry.fetched_at, cache::now_secs(), self.offline)
+        {
+            if entry.ref_kind != ref_kind.as_str() {
+                return Err(GitHubError::InvalidData(
+                    "cached ref kind does not match the request",
+                ));
+            }
+            validate_sha(&entry.sha, prefix)?;
             return Ok(ResolvedRef {
                 sha: entry.sha,
-                ref_kind: resolved_kind,
+                ref_kind,
                 published_at: entry.published_at,
             });
         }
@@ -304,26 +348,21 @@ impl GitHubClient {
         }
 
         let sha = self.api_resolve_sha(owner, repo, git_ref, ref_kind)?;
-
-        // published_at is enriched from list_releases in the scan layer when needed.
-        // Avoiding a per-tag releases/tags/{tag} API call here (was doubling network I/O).
-        let published_at = None;
-
-        if !self.no_cache {
-            self.write_cached(
-                owner,
-                repo,
-                git_ref,
-                ref_kind,
-                &sha,
-                published_at.as_deref(),
-            )?;
+        validate_sha(&sha, prefix)?;
+        if let Some(path) = path {
+            let entry = CacheEntry {
+                sha: sha.clone(),
+                ref_kind: ref_kind.to_string(),
+                published_at: None,
+                fetched_at: cache::now_secs(),
+            };
+            cache::write_entry(&path, &entry)?;
         }
 
         Ok(ResolvedRef {
             sha,
             ref_kind,
-            published_at,
+            published_at: None,
         })
     }
 
@@ -332,8 +371,14 @@ impl GitHubClient {
     /// Results are cached at `{cache}/github/{owner}/{repo}/releases/index.json`
     /// using the same offline/no_cache policy as [`Self::resolve_ref`].
     pub fn list_releases(&self, owner: &str, repo: &str) -> Result<Vec<Release>, GitHubError> {
-        if !self.no_cache
-            && let Some(index) = self.read_releases_cache(owner, repo)?
+        validate_repository(owner, repo)?;
+        let path = self
+            .cache
+            .as_ref()
+            .map(|cache| cache::releases_index_path(cache, owner, repo));
+        if let Some(path) = &path
+            && let Some(index) = cache::read_entry::<ReleasesIndex>(path)?
+            && cache::is_usable(index.fetched_at, cache::now_secs(), self.offline)
         {
             return Ok(index.releases);
         }
@@ -342,48 +387,14 @@ impl GitHubClient {
             return Err(GitHubError::Offline);
         }
 
-        let releases = self.api_list_releases(owner, repo)?;
-
-        if !self.no_cache {
-            self.write_releases_cache(owner, repo, &releases)?;
-        }
-
-        Ok(releases)
-    }
-
-    fn read_releases_cache(
-        &self,
-        owner: &str,
-        repo: &str,
-    ) -> Result<Option<ReleasesIndex>, GitHubError> {
-        let Some(cache) = &self.cache else {
-            return Ok(None);
-        };
-        let path = cache::releases_index_path(cache, owner, repo);
-        let data = match std::fs::read(&path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(GitHubError::CacheRead(e)),
-        };
-        let index: ReleasesIndex = serde_json::from_slice(&data).map_err(GitHubError::Json)?;
-        Ok(Some(index))
-    }
-
-    fn write_releases_cache(
-        &self,
-        owner: &str,
-        repo: &str,
-        releases: &[Release],
-    ) -> Result<(), GitHubError> {
-        let Some(cache) = &self.cache else {
-            return Ok(());
-        };
-        let path = cache::releases_index_path(cache, owner, repo);
         let index = ReleasesIndex {
-            releases: releases.to_vec(),
+            releases: self.api_list_releases(owner, repo)?,
             fetched_at: cache::now_secs(),
         };
-        cache::write_releases_index(&path, &index)
+        if let Some(path) = path {
+            cache::write_entry(&path, &index)?;
+        }
+        Ok(index.releases)
     }
 
     fn api_list_releases(&self, owner: &str, repo: &str) -> Result<Vec<Release>, GitHubError> {
@@ -391,11 +402,8 @@ impl GitHubClient {
         let mut page = 1u32;
 
         loop {
-            let url = format!(
-                "{}/repos/{owner}/{repo}/releases?per_page=100&page={page}",
-                self.base_url
-            );
-            let batch: Vec<ReleaseListItem> = self.get_json(&url, || GitHubError::NotFound {
+            let path = format!("/repos/{owner}/{repo}/releases?per_page=100&page={page}");
+            let batch: Vec<ReleaseListItem> = self.get_json(&path, || GitHubError::NotFound {
                 owner: owner.to_string(),
                 repo: repo.to_string(),
                 git_ref: String::new(),
@@ -428,48 +436,6 @@ impl GitHubClient {
         Ok(all)
     }
 
-    // --- Private: cache helpers ---
-
-    fn read_cached(
-        &self,
-        owner: &str,
-        repo: &str,
-        git_ref: &str,
-        ref_kind: RefKind,
-    ) -> Result<Option<CacheEntry>, GitHubError> {
-        let Some(cache) = &self.cache else {
-            return Ok(None);
-        };
-        let kind_dir = ref_kind_dir(ref_kind);
-        let path = cache::ref_path(cache, owner, repo, kind_dir, git_ref);
-        cache::read_entry(&path)
-    }
-
-    fn write_cached(
-        &self,
-        owner: &str,
-        repo: &str,
-        git_ref: &str,
-        ref_kind: RefKind,
-        sha: &str,
-        published_at: Option<&str>,
-    ) -> Result<(), GitHubError> {
-        let Some(cache) = &self.cache else {
-            return Ok(());
-        };
-        let kind_dir = ref_kind_dir(ref_kind);
-        let path = cache::ref_path(cache, owner, repo, kind_dir, git_ref);
-        let entry = CacheEntry {
-            sha: sha.to_string(),
-            ref_kind: ref_kind.to_string(),
-            published_at: published_at.map(str::to_string),
-            fetched_at: cache::now_secs(),
-        };
-        cache::write_entry(&path, &entry)
-    }
-
-    // --- Private: API calls ---
-
     fn api_resolve_sha(
         &self,
         owner: &str,
@@ -477,69 +443,69 @@ impl GitHubClient {
         git_ref: &str,
         ref_kind: RefKind,
     ) -> Result<String, GitHubError> {
-        let ref_path = match ref_kind {
-            RefKind::Tag => format!("tags/{git_ref}"),
-            RefKind::Branch => format!("heads/{git_ref}"),
-            RefKind::Sha => unreachable!("full SHA refs are short-circuited in resolve_ref"),
-        };
-        let url = format!("{}/repos/{owner}/{repo}/git/ref/{ref_path}", self.base_url);
-        let resp: GitRefResponse = self.get_json(&url, || GitHubError::NotFound {
+        let not_found = || GitHubError::NotFound {
             owner: owner.to_string(),
             repo: repo.to_string(),
             git_ref: git_ref.to_string(),
-        })?;
-
-        // Annotated tag: dereference the tag object to reach the commit SHA.
-        if resp.object.kind == "tag" {
-            let tag_url = format!(
-                "{}/repos/{owner}/{repo}/git/tags/{}",
-                self.base_url, resp.object.sha
-            );
-            let tag_resp: GitTagResponse = self.get_json(&tag_url, || GitHubError::NotFound {
-                owner: owner.to_string(),
-                repo: repo.to_string(),
-                git_ref: git_ref.to_string(),
-            })?;
-            return Ok(tag_resp.object.sha);
+        };
+        let repo_path = format!("/repos/{owner}/{repo}");
+        if ref_kind == RefKind::Sha {
+            let path = format!("{repo_path}/commits/{git_ref}");
+            let commit: CommitResponse = self.get_json(&path, not_found)?;
+            return Ok(commit.sha);
         }
 
+        let path = format!(
+            "{repo_path}/git/ref/{}/{}",
+            ref_kind.namespace(),
+            encode_ref_path(git_ref)
+        );
+        let mut resp: GitRefResponse = self.get_json(&path, not_found)?;
+        if ref_kind == RefKind::Tag && resp.object.kind == "tag" {
+            validate_sha(&resp.object.sha, None)?;
+            let path = format!("{repo_path}/git/tags/{}", resp.object.sha);
+            resp = self.get_json(&path, not_found)?;
+        }
+        if resp.object.kind != "commit" {
+            return Err(GitHubError::InvalidData("expected a commit object"));
+        }
         Ok(resp.object.sha)
     }
 
-    /// Perform a `GET` request to `url` and deserialize the JSON response body.
+    /// Perform a `GET` request to an API path and deserialize the JSON response body.
     ///
     /// `not_found_err` is called to construct the error when the server responds
     /// with HTTP 404. Rate-limit responses (403/429) map to
     /// [`GitHubError::RateLimited`].
     fn get_json<T: for<'de> Deserialize<'de>>(
         &self,
-        url: &str,
+        path: &str,
         not_found_err: impl FnOnce() -> GitHubError,
     ) -> Result<T, GitHubError> {
-        let req = self
+        let mut req = self
             .agent
-            .get(url)
+            .get(self.endpoint.request_uri(path)?)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", &format!("actioneer/{}", crate::VERSION))
             .header("X-GitHub-Api-Version", "2022-11-28");
 
-        let req = if let Some(token) = &self.token {
-            req.header("Authorization", &format!("Bearer {token}"))
-        } else {
-            req
-        };
+        if let ApiEndpoint::GitHub(auth) = &self.endpoint
+            && let Some(token) = auth.get_or_init(resolve_github_token)
+        {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
 
-        match req.call() {
-            Ok(mut resp) => resp.body_mut().read_json().map_err(map_body_error),
-            Err(ureq::Error::StatusCode(404)) => Err(not_found_err()),
-            Err(ureq::Error::StatusCode(403) | ureq::Error::StatusCode(429)) => {
-                Err(GitHubError::RateLimited)
-            }
-            Err(ureq::Error::StatusCode(code)) => Err(GitHubError::Http {
-                status: code,
+        let mut resp = req
+            .call()
+            .map_err(|e| GitHubError::Transport(e.to_string()))?;
+        match resp.status().as_u16() {
+            200..=299 => resp.body_mut().read_json().map_err(map_body_error),
+            404 => Err(not_found_err()),
+            403 | 429 => Err(GitHubError::RateLimited),
+            status => Err(GitHubError::Http {
+                status,
                 message: String::new(),
             }),
-            Err(e) => Err(GitHubError::Transport(e.to_string())),
         }
     }
 }
@@ -550,20 +516,13 @@ impl GitHubClient {
 /// 2. `gh auth token` fallback
 /// 3. `None` — caller proceeds without auth
 pub fn resolve_github_token() -> Option<String> {
-    resolve_github_token_from(|key| std::env::var(key).ok())
+    github_token_from_env(|key| std::env::var(key).ok()).or_else(gh_auth_token)
 }
 
-fn resolve_github_token_from<F>(env: F) -> Option<String>
-where
-    F: FnOnce(&str) -> Option<String>,
-{
-    if let Some(token) = env("GITHUB_TOKEN") {
-        let token = token.trim();
-        if !token.is_empty() {
-            return Some(token.to_string());
-        }
-    }
-    gh_auth_token()
+fn github_token_from_env(env: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    let token = env("GITHUB_TOKEN")?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 /// Read a token from `gh auth token` when the GitHub CLI is available.
@@ -597,42 +556,142 @@ fn map_body_error(e: ureq::Error) -> GitHubError {
     }
 }
 
-/// Returns `true` if `s` looks like a full 40-character SHA-1 hash.
-fn is_full_sha(s: &str) -> bool {
-    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+/// Escape literal URL delimiters in branch names, but keep slash-separated ref components.
+fn encode_ref_path(git_ref: &str) -> String {
+    use std::fmt::Write;
+    let mut path = String::with_capacity(git_ref.len());
+    for byte in git_ref.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            path.push(char::from(byte));
+        } else {
+            write!(path, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    path
 }
 
-/// Classify a git ref string as [`RefKind::Tag`] or [`RefKind::Branch`].
-///
-/// Mirrors the heuristic in `engine/reference.rs` but returns the GitHub
-/// client's own [`RefKind`]:
-/// - Starts with `v` followed by an ASCII digit → [`RefKind::Tag`]
-/// - Everything else → [`RefKind::Branch`]
-///
-/// Full SHAs are handled before this function is called (see [`is_full_sha`]).
+/// Each name must be a single path component in both API URLs and the disk cache.
+fn validate_repository(owner: &str, repo: &str) -> Result<(), GitHubError> {
+    for name in [owner, repo] {
+        if matches!(name, "" | "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(GitHubError::InvalidData("unsafe owner or repository name"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sha(sha: &str, prefix: Option<&str>) -> Result<(), GitHubError> {
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GitHubError::InvalidData(
+            "expected a 40-digit hexadecimal SHA",
+        ));
+    }
+    if let Some(prefix) = prefix
+        && !sha
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    {
+        return Err(GitHubError::InvalidData(
+            "commit SHA does not match the requested prefix",
+        ));
+    }
+    Ok(())
+}
+
+/// Mirror the pin classification in `engine/reference.rs`.
 fn classify_ref(s: &str) -> RefKind {
-    if s.starts_with('v') && s.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+    if (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        RefKind::Sha
+    } else if s.starts_with('v') && s.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
         RefKind::Tag
     } else {
         RefKind::Branch
     }
 }
 
-/// Map a [`RefKind`] to its cache subdirectory name (`"tags"` or `"heads"`).
-fn ref_kind_dir(kind: RefKind) -> &'static str {
-    match kind {
-        RefKind::Tag => "tags",
-        RefKind::Branch | RefKind::Sha => "heads",
-    }
-}
-
 #[cfg(test)]
-mod auth_tests {
-    use super::resolve_github_token_from;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha_classification_matches_engine_boundaries() {
+        assert_eq!(classify_ref("abc123"), RefKind::Branch);
+        assert_eq!(classify_ref("aBc1234"), RefKind::Sha);
+        assert_eq!(classify_ref(&"f".repeat(39)), RefKind::Sha);
+        assert_eq!(classify_ref(&"F".repeat(40)), RefKind::Sha);
+        assert_eq!(classify_ref(&"f".repeat(41)), RefKind::Branch);
+        assert_eq!(classify_ref("abc123g"), RefKind::Branch);
+    }
+
+    #[test]
+    fn unsafe_paths_fail_before_cache_lookup() {
+        let config = ActioneerConfig {
+            offline: true,
+            ..Default::default()
+        };
+        let client = GitHubClient::new(&config, None);
+        for name in ["", ".", "..", "o/r", r"a\b", "%2e%2e", "x?y", "a:b", "#r"] {
+            assert!(matches!(
+                client.resolve_ref(name, "repo", "v1"),
+                Err(GitHubError::InvalidData(_))
+            ));
+            assert!(matches!(
+                client.list_releases("owner", name),
+                Err(GitHubError::InvalidData(_))
+            ));
+        }
+        for git_ref in ["../main", r"..\main", "C:main"] {
+            assert!(matches!(
+                client.resolve_ref("o", "r", git_ref),
+                Err(GitHubError::InvalidData(_))
+            ));
+        }
+        assert!(matches!(
+            client.resolve_ref("my-org", ".github_repo", "feature/foo"),
+            Err(GitHubError::Offline)
+        ));
+    }
+
+    #[test]
+    fn offline_and_custom_clients_do_not_resolve_credentials() {
+        let config = ActioneerConfig {
+            offline: true,
+            ..Default::default()
+        };
+        let client = GitHubClient::new(&config, None);
+        assert!(matches!(
+            client.list_releases("o", "r"),
+            Err(GitHubError::Offline)
+        ));
+        assert!(matches!(&client.endpoint, ApiEndpoint::GitHub(token) if token.get().is_none()));
+
+        let custom = client.with_base_url("http://127.0.0.1:8080/");
+        assert_eq!(
+            custom.endpoint.request_uri("/repos/o/r").unwrap(),
+            "http://127.0.0.1:8080/repos/o/r"
+        );
+        let config = custom.agent.config();
+        assert!(config.proxy().is_none());
+        assert_eq!(config.max_redirects(), 0);
+        assert!(config.timeouts().global.is_some());
+    }
+
+    #[test]
+    fn custom_endpoint_rejects_embedded_credentials() {
+        let endpoint = ApiEndpoint::Custom("http://user:token@127.0.0.1:8080".into());
+        assert!(matches!(
+            endpoint.request_uri("/repos/o/r"),
+            Err(GitHubError::InvalidData(_))
+        ));
+    }
 
     #[test]
     fn resolve_github_token_reads_env() {
-        let token = resolve_github_token_from(|key| {
+        let token = github_token_from_env(|key| {
             assert_eq!(key, "GITHUB_TOKEN");
             Some("ghp_from_env".into())
         });
@@ -641,13 +700,12 @@ mod auth_tests {
 
     #[test]
     fn resolve_github_token_trims_env() {
-        let token = resolve_github_token_from(|_| Some("  ghp_trimmed  \n".into()));
+        let token = github_token_from_env(|_| Some("  ghp_trimmed  \n".into()));
         assert_eq!(token.as_deref(), Some("ghp_trimmed"));
     }
 
     #[test]
     fn resolve_github_token_ignores_empty_env() {
-        let token = resolve_github_token_from(|_| Some("   ".into()));
-        assert!(token.is_none() || token.as_deref() != Some("   "));
+        assert!(github_token_from_env(|_| Some("   ".into())).is_none());
     }
 }

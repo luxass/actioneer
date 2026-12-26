@@ -12,7 +12,7 @@ test "update_levels_pick_the_highest_eligible_release_independent_of_api_order" 
     let preview = test_release("v4.2.2")
     preview.prerelease = true
     items.push(move preview)
-    let releases = scan_releases(items, std.time.parse_rfc3339("2024-01-01T00:00:00Z")?, .None)
+    let releases = catalog_at(items, std.time.parse_rfc3339("2024-01-01T00:00:00Z")?, .None).stable
     let current = semver.Version.new(4, 1, 0)
     assert newer_release(releases, current, .Patch) == .Some("v4.1.2")
     assert newer_release(releases, current, .Minor) == .Some("v4.2.1")
@@ -21,7 +21,7 @@ test "update_levels_pick_the_highest_eligible_release_independent_of_api_order" 
 
 test "build_metadata_is_not_a_version_bump" {
     let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
-    let releases = scan_releases([test_release("v4.1.0+build")], now, .None)
+    let releases = catalog_at([test_release("v4.1.0+build")], now, .None).stable
     assert releases.len() == 1
     assert newer_release(releases, semver.Version.new(4, 1, 0), .Patch).is_none()
 }
@@ -31,9 +31,9 @@ test "young_releases_can_identify_a_major_pin_but_never_become_targets" {
     items[1].published_at = "9999-06-01T00:00:00Z"
     items[2].published_at = "9999-06-01T00:00:00Z"
     let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
-    let releases = scan_releases(items, now, .Some(604800))
-    assert scan_latest_on_major(releases, 4) == .Some("v4.1.0")
-    assert scan_latest_on_major(releases, 5).is_none()
+    let releases = catalog_at(items, now, .Some(604800)).stable
+    assert latest_on_line(releases, VersionLine { major: 4 }) == .Some("v4.1.0")
+    assert latest_on_line(releases, VersionLine { major: 5 }).is_none()
     assert exact_release(releases, "v4.2.0").is_none()
     assert releases[1].tag == "v4.2.0" && !releases[1].old_enough
 }
@@ -68,6 +68,38 @@ test "verified SHA comparison ignores case and a major version is not inferred f
         let reference = scan_test_reference(.FullSha, sha, .Some("v4.2.0"))
         let report = scan_reference(Config { offline: true }, reference, [test_release("v4.2.0")], mut source)?
         assert report.issues.is_empty() && report.planned.is_none()
-        assert scan_major("4").is_none()
+        assert version_line("4").is_none()
+    }
+}
+
+test "a moving minor pin never expands beyond that minor, even with major updates enabled" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        source.resolved.insert("v4.0", ResolvedRef { sha: "sha-v4.0.0", ref_kind: .Tag })
+        let reference = scan_test_reference(.Tag, "v4.0", .Some("build only"))
+        let releases = scan_test_releases()
+        let config = Config { pin: .Tag, update: .Major, offline: true }
+        let report = scan_reference(config, reference, releases, mut source)?
+        assert report.issues.is_empty()
+        let plan = report.planned.get()?
+        assert plan.to_ref == "v4.0.1" && target_comment(reference, plan).is_none()
+    }
+}
+
+test "auto mode remembers an uncached alias offline and uses the exact release" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            let source = scan_test_repo()
+            source.resolved.insert("v4.0", ResolvedRef { sha: "sha-v4.0.0", ref_kind: .Tag })
+            let reference = scan_test_reference(.Tag, "v4.0", .None)
+            let config = Config { pin: .Auto, offline: true }
+            for _ in 0..2 {
+                let report = scan_reference(config, reference, scan_test_releases(), mut source)?
+                assert report.issues.is_empty()
+                assert report.planned.get()?.to_ref == "v4.2.0"
+            }
+        }
     }
 }

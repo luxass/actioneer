@@ -44,13 +44,13 @@ priv fn scan_test_releases() -> Vec<Release> {
 test "scan exact versions by level and preserve Rust issue order" {
     provide { std.sys.Host } {
         let source = scan_test_repo()
-        let reference = scan_test_reference(.Tag, "v4.0.0", .Some("old \"tag\""))
+        let reference = scan_test_reference(.Tag, "v4.0.0", .Some("v4.1.0 old \"tag\""))
         let releases = scan_test_releases()
         let report = scan_reference(Config {}, reference, releases, mut source)?
-        assert std.json.encode(report.comment_match) == r#"{"Mismatch":{"comment":"old \"tag\"","expected":"v4.0.0"}}"#
+        assert std.json.encode(report.comment_match) == r#"{"Mismatch":{"comment":"v4.1.0 old \"tag\"","expected":"v4.0.0"}}"#
         assert report.issues.len() == 2
         assert std.json.encode(report.issues[0]) == r#"{"kind":"not-sha-pinned"}"#
-        assert std.json.encode(report.issues[1]) == r#"{"kind":"comment-mismatch","comment":"old \"tag\"","expected":"v4.0.0"}"#
+        assert std.json.encode(report.issues[1]) == r#"{"kind":"comment-mismatch","comment":"v4.1.0 old \"tag\"","expected":"v4.0.0"}"#
         assert report.current.published_at == .Some("2020-01-01T00:00:00Z")
         assert report.planned.is_some()
         if report.planned is .Some(plan) {

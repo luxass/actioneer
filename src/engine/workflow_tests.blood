@@ -177,6 +177,73 @@ test "job_with_only_run_steps_no_references" {
     assert doc.references.is_empty()
 }
 
+test "composite_action_steps_keep_context_and_source_positions" {
+    let source = """
+        name: Build
+        runs:
+          using: composite
+          steps:
+            - shell: bash
+              run: |
+                uses: actions/checkout@v4 # not a step
+            - name: Checkout
+              uses: 'actions/checkout@v4' # v4.2.0
+            - uses: ./.github/actions/setup
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.name == .Some("Build")
+    assert doc.references.len() == 2
+    let checkout = doc.references[0]
+    assert checkout.raw == "actions/checkout@v4"
+    assert checkout.kind == .Action
+    assert checkout.job_id == "runs"
+    assert checkout.job_name.is_none()
+    assert checkout.step_name == .Some("Checkout")
+    assert checkout.step_index == .Some(1)
+    assert checkout.line == .Some(9)
+    assert checkout.line_comment == .Some("v4.2.0")
+    let local = doc.references[1]
+    assert local.kind == .LocalAction
+    assert local.subpath == .Some("./.github/actions/setup")
+    assert local.job_id == "runs"
+    assert local.step_name.is_none()
+    assert local.step_index == .Some(2)
+    assert local.line == .Some(10)
+}
+
+test "only_composite_actions_contribute_runs_steps" {
+    for runtime in ["using: node20", "using: docker", ""] {
+        let source = "runs:\n  $runtime\n  steps:\n    - uses: actions/checkout@v4\n"
+        assert parse_workflow(source).value()?.references.is_empty()
+    }
+}
+
+test "composite references follow jobs and ignore job-only fields on runs" {
+    let source = """
+        runs:
+          using: composite
+          name: Not a job
+          uses: ignored/action@v1
+          steps:
+            - uses: tools/lint@v1
+        jobs:
+          build:
+            steps:
+              - uses: tools/build@v2
+        """
+    let doc = parse_workflow(source).value()?
+    assert doc.references.len() == 2
+    assert doc.references[0].job_id == "build"
+    assert doc.references[0].line == .Some(10)
+    assert doc.references[1].job_id == "runs"
+    assert doc.references[1].job_name.is_none()
+    assert doc.references[1].line == .Some(6)
+    assert parse_workflow("runs: null").value()?.references.is_empty()
+    for invalid in ["runs: []", "runs: { using: [composite] }", "runs: { using: docker, steps: {} }", "runs: { using: composite, steps: [42] }"] {
+        assert parse_workflow(invalid).is_err()
+    }
+}
+
 test "invalid_yaml_returns_error" {
     assert parse_workflow(": bad: yaml: ][").is_err()
 }

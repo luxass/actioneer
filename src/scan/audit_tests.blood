@@ -79,8 +79,8 @@ test "latest_on_major_skips_a_young_newer_release" {
     let releases = provide { std.sys.Host } { checkout_releases()? }
     releases[1].published_at = "9999-06-01T00:00:00Z"
     let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
-    let candidates = scan_releases(releases, now, scan_min_age(.Some(CliDuration { amount: 7, unit: "d" })))
-    assert scan_latest_on_major(candidates, 4) == .Some("v4.1.0")
+    let candidates = catalog_at(releases, now, scan_min_age(.Some(CliDuration { amount: 7, unit: "d" })))
+    assert latest_on_line(candidates.stable, VersionLine { major: 4 }) == .Some("v4.1.0")
 }
 
 test "latest_on_major_returns_none_when_all_releases_are_too_young" {
@@ -88,8 +88,8 @@ test "latest_on_major_returns_none_when_all_releases_are_too_young" {
     releases[0].published_at = "9998-06-01T00:00:00Z"
     releases[1].published_at = "9999-06-01T00:00:00Z"
     let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
-    let candidates = scan_releases(releases, now, scan_min_age(.Some(CliDuration { amount: 7, unit: "d" })))
-    assert scan_latest_on_major(candidates, 4).is_none()
+    let candidates = catalog_at(releases, now, scan_min_age(.Some(CliDuration { amount: 7, unit: "d" })))
+    assert latest_on_line(candidates.stable, VersionLine { major: 4 }).is_none()
 }
 
 priv fn plan_checkout_major(releases: Vec<Release>) -> Option<Plan> fails { GithubError } {

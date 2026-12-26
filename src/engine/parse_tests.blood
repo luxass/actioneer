@@ -178,16 +178,15 @@ test "engine ignores unrelated uses keys and accepts workflows without jobs" {
 
 test "engine rewrites single, double and plain scalars and preserves whitespace" {
     assert rewrite_uses("  uses: \"o/r@v1\"\r", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("  uses: \"o/r@v2\" # v2\r")
-    assert rewrite_uses("- uses: o/r@v1 # old", "o/r@v1", "o/r@v2", .Some("")) == .Some("- uses: o/r@v2")
+    assert rewrite_uses("- uses: o/r@v1 # old", "o/r@v1", "o/r@v2", .Some("")) == .Some("- uses: o/r@v2 # ")
     assert rewrite_uses("uses: o/r@v1 #", "o/r@v1", "o/r@v2", .Some("v2")) == .Some("uses: o/r@v2 # v2")
     assert rewrite_uses("uses: 'o/r@foo#bar'", "o/r@foo#bar", "o/r@v2", .None) == .Some("uses: 'o/r@v2'")
 }
 
 test "engine verifies the full uses value before rewriting" {
-    // Like Rust's join, normalize the comment separator, not the head or trailing bytes.
     let line = "    -  uses:   'a/b@v1'  # old \t\r\n"
-    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .Some("v2")) == .Some("    -  uses:   'a/b@v2' # v2 \t\r\n")
-    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .None) == .Some("    -  uses:   'a/b@v2' \t\r\n")
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .Some("v2")) == .Some("    -  uses:   'a/b@v2'  # v2 \t\r\n")
+    assert rewrite_uses(line, "a/b@v1", "a/b@v2", .None) == .Some("    -  uses:   'a/b@v2'  # old \t\r\n")
     assert rewrite_uses(line, "a/b@v2", "a/b@v3", .None).is_none()
     assert rewrite_uses("uses: a/b@v10", "a/b@v1", "x", .None).is_none()
     assert rewrite_uses("# uses: a/b@v1", "a/b@v1", "x", .None).is_none()

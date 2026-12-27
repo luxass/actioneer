@@ -1,0 +1,80 @@
+namespace actioneer
+
+priv fn unresolved(mut report: Assessment, message: str) {
+    report.issues.push(.ResolutionFailed { message: message.clone() })
+    report.blocked = true
+}
+
+// The coordinator handles local calls, skipped branches and malformed pins without I/O.
+priv fn assess_pin(config: Config, reference: ActionReference, written: WrittenPin) -> Assessment {
+    let report = Assessment {
+        current: ResolvedRef { sha: "", ref_kind: .Sha }
+        comment_match: scan_comment_match(reference)
+    }
+    if reference.kind == .ReusableWorkflow && reference.owner.is_none() { return report }
+    if audit_tier(reference.kind) == .Secondary {
+        report.issues.push(.SecondaryReference { reference_kind: display_reference_kind(reference.kind) })
+        return report
+    }
+
+    scan_audit_pin(config, reference, written, mut report)
+    if !scan_is_sha(reference) && comment_version(reference).is_some() && report.comment_match is .Mismatch { comment, expected } {
+        report.issues.push(.CommentMismatch { comment: comment.clone(), expected: expected.clone() })
+    }
+    if !report.blocked && (reference.owner.is_none() || reference.repo.is_none() || (reference.git_ref ?? "").is_empty()) {
+        unresolved(mut report, "missing repository or ref in uses: value")
+    }
+    report
+}
+
+priv fn assess_cached(config: Config, reference: ActionReference, mut source: ScanRepo, mut catalog: ReleaseCatalog) -> Assessment
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    let written = written_pin(reference)
+    let report = assess_pin(config, reference, written)
+    if report.blocked || !is_primary(reference) { return report }
+    let pin = reference.git_ref ?? ""
+    let failure: Option<str> = .None
+    report.current = scan_resolve(config, mut source, pin) catch {
+        LookupFailure { message, .. } => {
+            failure = .Some(message)
+            ResolvedRef { sha: "", ref_kind: .Sha }
+        },
+        _ => ?,
+    }
+    let mismatch = false
+    if scan_is_sha(reference) {
+        mismatch = scan_provenance(config, mut source, written, mut report)?
+    }
+    let needs_releases = reference.pin_kind == .Tag || !(written.version is .Unknown)
+    if needs_releases && failure.is_none() && !report.blocked {
+        load_releases(config, mut source, mut catalog) catch {
+            LookupFailure { message, .. } => failure = .Some(message),
+            _ => ?,
+        }
+        if failure.is_none() && !mismatch && (reference.pin_kind == .Tag || written.version is .Exact(_)) {
+            if catalog.published.lookup(written.tag) is .Some(date) { report.current.published_at = .Some(date) }
+        }
+    }
+    if config.min_release_age is .Some(age) && report.current.published_at is .Some(date) && scan_old_enough(date, std.sys.Clock.wall(), scan_min_age(config.min_release_age)) is .Some(false) {
+        report.issues.push(.ReleaseTooYoung { min_age: cli_display_duration(age), published_at: date.clone() })
+        report.blocked = true
+    }
+    if failure is .Some(message) { unresolved(mut report, message) }
+    else if needs_releases && catalog.state is .Loaded && is_updatable(reference) {
+        scan_audit_level(catalog.stable, written, reference.pin_kind, config, mut report)
+    }
+    if !is_updatable(reference) || report.blocked || !needs_releases { return report }
+    let planned = propose_update(config, reference, written, catalog, mut source, report.current.sha, mismatch) catch {
+        LookupFailure { message, .. } => {
+            unresolved(mut report, "update lookup failed for $message")
+            return report
+        },
+        _ => ?,
+    }
+    if planned.is_some() && reference.line.is_none() {
+        unresolved(mut report, "cannot identify a unique source line for this update")
+    } else {
+        report.planned = move planned
+    }
+    report
+}

@@ -1,0 +1,119 @@
+namespace actioneer
+
+priv const TUI_TICK_NS: u64 = 100_000_000
+
+priv fn tui_present(mut screen: terminal.Screen, mut app: TuiApp) -> u64 {
+    if !screen.stale(app.revision) { return 0 }
+    // If only the tick changed, leave the rest of the backing grid untouched.
+    if app.phase is .Scanning && screen.drawn is .Some(last) && !screen.stale(last.rev) {
+        if tui_body(screen.grid) is .Some(body) { tui_draw_spinner(mut screen.grid, body, app.tick) }
+    } else {
+        tui_draw(mut screen.grid, mut app)
+    }
+    screen.present(app.revision)
+}
+
+priv fn tui_show(mut host: terminal.Host, mut screen: terminal.Screen, mut app: TuiApp) -> Result<(), str>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let bytes = tui_present(mut screen, mut app)
+    if !host.show(mut screen, bytes) { return .Err("Terminal write failed.") }
+    .Ok(())
+}
+
+priv fn tui_session(mut host: terminal.Host, mut app: TuiApp, scans: std.sync.Channel<Result<Scan, str>>) -> Result<TuiExit, str>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let buf: [u8; 4096] = [0; 4096]
+    let next_tick = host.now() + TUI_TICK_NS
+    loop {
+        tui_show(mut host, mut screen, mut app)?
+        host.sync_input_deadline(screen.esc_due)
+        // After the scan only input, resize or an incomplete escape sequence wakes us.
+        let deadline = if app.phase is .Scanning { next_tick } else { 0 }
+        let n = host.read(screen.wait_deadline(deadline), mut buf)
+        if n < 0 { return .Err("Terminal input closed.") }
+        let now = host.now()
+        let relayout = false
+        if app.phase is .Scanning {
+            // A completed scan (including a failure) wins over a queued quit key.
+            let received = scans.try_recv()
+            if !(received is .Err(.Empty)) {
+                let result = received.ok().unwrap_or(.Err("scan worker exited unexpectedly"))
+                tui_finish_scan(mut app, move result)
+                relayout = true
+            } else if now >= next_tick {
+                tui_tick(mut app)
+                next_tick = now + TUI_TICK_NS
+            }
+        }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(buf[0..n.to_u64()], now)
+            if event is .None { break }
+            if event is .Resize { .. } {
+                relayout = true
+                continue
+            }
+            // Batch movement keys, but never handle input with a stale viewport.
+            if relayout { tui_show(mut host, mut screen, mut app)? }
+            let prompt = app.list.prompt
+            if tui_event(mut app, event) is .Some(exit) { return .Ok(exit) }
+            relayout = prompt != app.list.prompt
+        }
+    }
+}
+
+priv fn tui_open_terminal(input: i32, output: i32) -> terminal.Host needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    terminal.host_open_fds(input, output, terminal.HostOptions { mouse: false, kitty: false, probes: false })
+}
+
+// Host registers abnormal-exit cleanup. Never submit updates after a failed restore.
+priv fn tui_restore_terminal<T>(move host: terminal.Host, move result: Result<T, str>) -> Result<T, str>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let status = terminal.Host.close(move host)
+    if status != 0 { return .Err("Terminal I/O error: $status") }
+    result
+}
+
+/// Returns the original scan and zero-based indices in scan order, or None on
+/// cancellation. The terminal is restored before the caller can apply updates.
+priv fn interactive_update(invocation: Invocation) -> Result<Option<InteractiveUpdate>, str> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+    terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    tui_update_on(tui_open_terminal(0, 1), invocation)
+}
+
+priv fn tui_update_on(move host: terminal.Host, invocation: Invocation) -> Result<Option<InteractiveUpdate>, str> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+    terminal.HostSys, std.os.Libc, std.os.ExitCleanup
+} {
+    if !host.is_tty() {
+        let error = terminal.Host.close(move host)
+        return .Err("Cannot open interactive terminal (error $error).")
+    }
+    let app = TuiApp { level: invocation.config.update }
+    let scans = std.sync.Channel.new<Result<Scan, str>>(1)
+    defer std.sync.Channel.release(move scans)
+    // Env isn't shareable. Give the worker an immutable copy of the active layer.
+    let environment = std.sys.Env.snapshot()
+    let decision = scope {
+        let worker = fork {
+            defer std.sync.Channel.close(scans)
+            let result = provide { std.sys.Env.Fixed(environment.clone()) } { scan_workspace(invocation) }
+            let _ = scans.try_send(move result)
+        }
+        let result = tui_session(mut host, mut app, scans)
+        // Restore immediately, even if a cancelled worker still has I/O to unwind.
+        let restored = tui_restore_terminal(move host, move result)
+        if app.phase is .Scanning {
+            std.tasks.Task.cancel(move worker)
+        } else {
+            std.tasks.Task.join_ok(move worker)
+        }
+        restored
+    }
+    let exit = decision?
+    tui_finish_update(move app, exit)
+}

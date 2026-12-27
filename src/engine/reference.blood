@@ -1,0 +1,86 @@
+namespace actioneer
+
+priv fn display_pin_kind(pin_kind: PinKind) -> str {
+    match pin_kind {
+        .FullSha => "full-sha",
+        .ShortSha => "short-sha",
+        .Tag => "tag",
+        .Branch => "branch",
+        .Unpinned => "unpinned",
+    }
+}
+
+priv fn display_reference_kind(kind: ReferenceKind) -> str {
+    match kind {
+        .Action => "action",
+        .LocalAction => "local",
+        .Docker => "docker",
+        .ReusableWorkflow => "reusable-workflow",
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum AuditTier { Primary, Secondary }
+
+priv fn audit_tier(kind: ReferenceKind) -> AuditTier {
+    if kind == .Action || kind == .ReusableWorkflow { .Primary } else { .Secondary }
+}
+
+priv fn is_primary(reference: ActionReference) -> bool {
+    audit_tier(reference.kind) == .Primary && !(reference.kind == .ReusableWorkflow && reference.owner.is_none())
+}
+
+priv fn is_updatable(reference: ActionReference) -> bool {
+    match reference.kind {
+        .Action => true,
+        .ReusableWorkflow => reference.owner.is_some() && reference.step_index.is_none(),
+        .LocalAction | .Docker => false,
+    }
+}
+
+priv fn engine_pin_kind(git_ref: str) -> PinKind {
+    if git_ref.starts_with("v") && git_ref.len() > 1 && git_ref.byte(1) >= '0' && git_ref.byte(1) <= '9' {
+        return .Tag
+    }
+    if git_ref.len() < 7 || git_ref.len() > 40 { return .Branch }
+    for i in 0..git_ref.len() {
+        if std.enc.hex_nibble(git_ref.byte(i)).is_none() { return .Branch }
+    }
+    if git_ref.len() == 40 { .FullSha } else { .ShortSha }
+}
+
+priv fn engine_reference(raw: str, job_id: str, job_name: Option<str>) -> ActionReference {
+    let reference = ActionReference {
+        raw: raw.clone(), kind: .Action, pin_kind: .Unpinned,
+        job_id: job_id.clone(), job_name: job_name.clone(),
+    }
+    if raw.starts_with("docker://") {
+        reference.kind = .Docker
+        reference.subpath = .Some(raw[9..raw.len()].clone())
+        return reference
+    }
+    let at = raw.find("@") ?? raw.len()
+    if at < raw.len() {
+        let git_ref = raw[at + 1..raw.len()]
+        reference.git_ref = .Some(git_ref.clone())
+        reference.pin_kind = engine_pin_kind(git_ref)
+    }
+    let path = raw[0..at]
+    if path.starts_with("./") || path.starts_with("../") {
+        reference.kind = .LocalAction
+        reference.subpath = .Some(path.clone())
+    } else {
+        let slash = path.find("/") ?? path.len()
+        reference.owner = .Some(path[0..slash].clone())
+        if slash == path.len() { return reference }
+        let second = path.find_from("/", slash + 1) ?? path.len()
+        reference.repo = .Some(path[slash + 1..second].clone())
+        if second < path.len() { reference.subpath = .Some(path[second + 1..path.len()].clone()) }
+    }
+    if reference.subpath is .Some(subpath) {
+        if subpath.contains(".github/workflows/") && (subpath.ends_with(".yml") || subpath.ends_with(".yaml")) {
+            reference.kind = .ReusableWorkflow
+        }
+    }
+    reference
+}

@@ -1,0 +1,27 @@
+namespace actioneer
+
+priv fn scan_workspace(invocation: Invocation) -> Result<Scan, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let documents = load_documents(invocation.paths)?
+    let paths = documents.keys()
+    paths.sort()
+    let assessments = resolve_repositories(invocation.config, paths, documents)?
+
+    // Only the coordinator writes the report, in file and source order.
+    let scan = Scan {}
+    let position: u64 = 0
+    for path in paths {
+        let .Some(document) = documents.get_view(path) else { continue }
+        let workflow = WorkflowReport { path: path.clone(), name: document.name.clone() }
+        for reference in document.references {
+            let assessment = if assessments[position].take() is .Some(done) { done } else {
+                assess_pin(invocation.config, reference, written_pin(reference))
+            }
+            record_reference(mut scan, mut workflow, reference, move assessment, invocation.config)
+            position += 1
+        }
+        scan.audit.stats.workflows += 1
+        scan.audit.workflows.push(move workflow)
+    }
+    .Ok(move scan)
+}

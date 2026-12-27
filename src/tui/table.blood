@@ -1,0 +1,127 @@
+namespace actioneer
+
+@derive(Copy)
+priv struct TuiColumns {
+    priv action_width: u64
+    priv from_x: u64
+    priv from_width: u64
+    priv to_x: u64
+    priv to_width: u64
+}
+
+priv fn tui_columns(list: TuiList, body: TuiBody) -> TuiColumns {
+    // Narrow tables spend the arrow and extra gap on readable pins instead.
+    let gap: u64 = if body.width >= 48 { 2 } else { 1 }
+    let arrow: u64 = if body.width >= 48 { 3 } else { 1 }
+    let available = body.width - 5 - gap - arrow
+    let budget = std.num.max(14, available.saturating_sub(16))
+    let left = std.num.min(list.from_width, budget / 2)
+    let to_width = std.num.min(list.to_width, budget - left)
+    let from_width = std.num.min(list.from_width, budget - to_width)
+    let action_width = std.num.min(list.action_width, available - from_width - to_width)
+    let from_x = body.x + 5 + action_width + gap
+    let to_x = from_x + from_width + arrow
+    TuiColumns { action_width, from_x, from_width, to_x, to_width }
+}
+
+priv fn tui_draw_pin(mut grid: terminal.Grid, x: u64, y: u64, width: u64, pin: str, style: terminal.Style) {
+    let label = terminal.sanitize_visible(pin)
+    if std.text.str_width(label) > width && (try label.find(" (")) is .Ok(paren) {
+        let version = label[..paren]
+        if std.text.str_width(version) + 4 < width {
+            // Keep the version, a prefix of the SHA, the ellipsis and the closing paren.
+            let end = terminal.put_str_fit(mut grid, x, y, width - 1, label, style, .Right)
+            let _ = terminal.put_str(mut grid, end, y, ")", style)
+        } else {
+            let _ = terminal.put_str_fit(mut grid, x, y, width, version, style, .Middle)
+        }
+        return
+    }
+    let _ = terminal.put_str_fit(mut grid, x, y, width, label, style, .Middle)
+}
+
+priv fn tui_workflow_name(row: Row) -> str {
+    terminal.sanitize_visible(workflow_label(row.path))
+}
+
+priv fn tui_action_name(row: Row) -> str {
+    let raw = row.reference.raw
+    terminal.sanitize_visible(raw[..(raw.find("@") ?? raw.len())])
+}
+
+priv fn tui_details(mut grid: terminal.Grid, body: TuiBody, row: Row) {
+    let pin = match row.reference.pin_kind {
+        .FullSha => "SHA", .ShortSha => "short SHA", .Tag => "tag",
+        .Branch => "branch", .Unpinned => "unpinned",
+    }
+    let reason = match row.plan.reason {
+        .SemverBump { level } => "${update_label(level)} update",
+        .RePinSha => "refresh SHA", .PinToSha => "pin to SHA", .AlreadyUpToDate => "up to date",
+    }
+    let y = body.y + body.height - 2
+    let path = terminal.sanitize_visible(row.path)
+    let location = if row.reference.line is .Some(line) { "$path:$line" } else { path }
+    let _ = terminal.put_str_fit(mut grid, body.x, y, body.width, location, tui_bold(TUI_WORKFLOW), .Middle)
+    let _ = terminal.put_str(mut grid, body.x, y + 1, "Pin: $pin    Reason: $reason", terminal.style_fg(TUI_INFO))
+}
+
+priv fn tui_table(mut grid: terminal.Grid, mut list: TuiList, rows: Vec<Row>, body: TuiBody) {
+    let x = body.x
+    let columns = tui_columns(list, body)
+    let top = body.y
+    let height = body.height
+    let details = body.width >= 48 && height >= 10
+    if details && list.lines[list.focus] is .Action(index) {
+        tui_details(mut grid, body, rows[index])
+        height -= 3
+    }
+    // On the smallest screen, warnings and a prompt can leave just the focused row.
+    if body.height > 1 {
+        if details {
+            let _ = terminal.put_str(mut grid, x + 5, top, "Action", tui_bold(TUI_INFO))
+        } else if list.lines[list.focus] is .Action(index) {
+            let row = rows[index]
+            let location = "${tui_workflow_name(row)}:${row.reference.line ?? 0}"
+            let _ = terminal.put_str_fit(mut grid, x, top, columns.action_width + 5, location, terminal.style_fg(TUI_WORKFLOW), .Middle)
+        }
+        let _ = terminal.put_str(mut grid, columns.from_x, top, "From", tui_bold(TUI_FROM))
+        let _ = terminal.put_str(mut grid, columns.to_x, top, "To", tui_bold(TUI_TO))
+        top += 1
+    }
+    tui_set_viewport(mut list, body.y + height - top)
+    let end = std.num.min(list.lines.len(), list.scroll + list.viewport)
+    for i in list.scroll..end {
+        let y = top + i - list.scroll
+        let focused = i == list.focus
+        if focused {
+            let _ = terminal.put_str(mut grid, x, y, "›", tui_bold(TUI_ACCENT))
+        }
+        match list.lines[i] {
+            .Spacer => (),
+            .Header { first, count } => {
+                let folded = list.collapsed.contains(first)
+                let suffix = " ($count)"
+                let style = tui_bold(TUI_WORKFLOW)
+                let name = tui_workflow_name(rows[first])
+                let _ = terminal.put_str(mut grid, x + 1, y, if folded { "▸" } else { "▾" }, style)
+                let next = terminal.put_str_fit(mut grid, x + 3, y, body.width - 3 - suffix.len(), name, style, .Middle)
+                let _ = terminal.put_str(mut grid, next, y, suffix, terminal.style_fg(TUI_MUTED))
+            },
+            .Action(index) => {
+                let row = rows[index]
+                let checked = list.selected.contains(index)
+                let mark = if checked { "[✓]" } else { "[ ]" }
+                let ink = if checked { TUI_TO } else { TUI_MUTED }
+                let _ = terminal.put_str(mut grid, x + 1, y, mark, terminal.style_fg(ink))
+                let action = tui_action_name(row)
+                let style = if focused { tui_bold(.Default) } else { terminal.style_fg(.Default) }
+                let _ = terminal.put_str_fit(mut grid, x + 5, y, columns.action_width, action, style, .Middle)
+                tui_draw_pin(mut grid, columns.from_x, y, columns.from_width, row.from_label, terminal.style_fg(TUI_FROM))
+                if body.width >= 48 {
+                    let _ = terminal.put_str(mut grid, columns.to_x - 2, y, "→", terminal.style_fg(TUI_MUTED))
+                }
+                tui_draw_pin(mut grid, columns.to_x, y, columns.to_width, row.to_label, terminal.style_fg(TUI_TO))
+            },
+        }
+    }
+}

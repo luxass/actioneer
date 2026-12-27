@@ -1,59 +1,14 @@
 # Engine - living specification
 
-> **Version:** v0.2
-> This document tracks design decisions, assumptions, and open questions for the
-> `actioneer::engine` module. Update it when the design changes.
-
 ## Overview
 
-The engine is a pure parsing layer: YAML content in → typed references out.
-It does **no** I/O, no network requests, and no file discovery.
-
-```
-&str (workflow or action manifest YAML)
-        │
-        ▼
-  parse_workflow()
-        │
-        ├─ serde_yaml → RawWorkflow (internal)
-        │
-        ├─ for each jobs.<id>:
-        │    • job-level `uses` (reusable workflow call)
-        │    • step-level `uses` (per step)
-        │
-        ├─ if runs.using == "composite":
-        │    • step-level `uses` in runs.steps
-        │
-        ├─ parse_uses() per raw string
-        │
-        └─ match borrowed YAML values to standalone source lines
-                │
-                ▼
-         WorkflowDocument { name, references: Vec<ActionReference> }
-```
-
-## Module layout
-
-| Path | Role |
-|------|------|
-| `src/engine/mod.rs` | Public types: `ActionReference`, `AuditTier`, `PinKind`, `ReferenceKind`, `WorkflowDocument`, `ParseError`, `CommentMatch`; public functions: `parse_workflow`, `comment_matches_ref` |
-| `src/engine/parse.rs` | `parse_workflow`, borrowed YAML values, and source positions |
-| `src/engine/uses_line.rs` | Split and rebuild standalone `uses:` lines and their comments |
-| `src/engine/reference.rs` | `parse_uses` + `classify_ref` |
-| `testdata/workflows/` | YAML fixtures for integration tests |
-| `tests/engine.rs` | Integration test suite |
-
-## Public API
-
-```rust
-pub fn parse_workflow(content: &str) -> Result<WorkflowDocument, ParseError>
-pub fn comment_matches_ref(reference: &ActionReference) -> CommentMatch
-```
-
-`parse_workflow` is the primary entry point. `comment_matches_ref` operates on an already-parsed
-`ActionReference` and is a pure utility with no I/O. `ActionReference::is_local_reusable_workflow`
-distinguishes repository-local workflow paths from remote reusable workflow references without
-introducing a separate `ReferenceKind`.
+[The engine](../src/engine/workflow.blood) parses YAML without file or network access.
+`parse_workflow` returns a `Workflow` or an error string. It walks each job in
+source order, records the job call before the steps and finds the source lines.
+For a composite action it reads `runs.steps` and uses `runs` as the job ID.
+`rewrite_uses` checks the original value and preserves indentation, quotes and notes.
+See [model.blood](../src/model.blood) for the fields and [workflow_tests.blood](../src/engine/workflow_tests.blood) for examples.
+The names below describe the JSON contract, not Rust library types.
 
 ## Types
 
@@ -68,38 +23,16 @@ Classifies **what** is referenced (orthogonal to how it is pinned):
 | `Docker` | `docker://alpine:3.14` |
 | `ReusableWorkflow` | `./.github/workflows/ci.yml` or `org/repo/.github/workflows/ci.yml@v1` |
 
-Methods on `ReferenceKind`:
+### Audit and updates
 
-| Method | Return type | Purpose |
-|--------|------------|---------|
-| `audit_tier()` | `AuditTier` | Which audit tier applies |
-| `is_updatable()` | `bool` | Whether automatic updates are supported |
+| Reference | Audit tier | Automatic update |
+|-----------|------------|------------------|
+| Remote action | Primary | Yes |
+| Remote reusable workflow | Primary | Only in a job-level call |
+| Local reusable workflow | Secondary | No remote checks or updates |
+| Docker or local action | Secondary | Inventory only |
 
-### `AuditTier`
-
-Classifies how a `ReferenceKind` participates in audit and update operations.
-The engine always parses every reference regardless of tier; filtering belongs in the
-audit/update layer.
-
-| Variant | Meaning |
-|---------|---------|
-| `Primary` | Full pin checks; automatic updates supported (where implemented) |
-| `Secondary` | Partial checks / warnings only; no automatic updates in the current iteration |
-
-Tier assignment per `ReferenceKind`:
-
-| `ReferenceKind` | `AuditTier` | `is_updatable()` | Notes |
-|-----------------|-------------|-----------------|-------|
-| `Action` | `Primary` | `true` | Full pin checks and SHA update |
-| `ReusableWorkflow` | `Primary` | `true` | Only remote job-level calls can receive updates |
-| `Docker` | `Secondary` | `false` | Tag/digest warnings only |
-| `LocalAction` | `Secondary` | `false` | Inventory only |
-
-The kind-level tier for `ReusableWorkflow` describes remote calls. Local reusable workflow calls
-retain that parsed kind, but the scan layer identifies them with
-`ActionReference::is_local_reusable_workflow`, inventories them as secondary references, and does
-not apply GitHub resolution or SHA-pin requirements. Use `ActionReference::is_updatable()`
-to exclude local calls and reusable workflow paths in steps.
+Use `is_updatable(reference)` for update decisions. It checks the location of the call as well as the reference kind.
 
 ### `PinKind`
 
@@ -125,15 +58,15 @@ Classifies **how** the `@ref` component is pinned:
 | `subpath` | `Option<String>` | Third segment+; local path; docker image:tag |
 | `git_ref` | `Option<String>` | The `@ref` part only |
 | `step_name` | `Option<String>` | Step `name:` field if present |
-| `job_id` | `String` | Map key under `jobs:` or `runs` for a composite action |
-| `job_name` | `Option<String>` | Job `name:` field if present. `None` for a composite action |
+| `job_id` | `str` | Map key under `jobs:` or `runs` for a composite step |
+| `job_name` | `Option<String>` | Job `name:` field if present |
 | `step_index` | `Option<usize>` | Zero-based index; `None` for job-level `uses:` |
 | `line` | `Option<u32>` | 1-based line number (best-effort) |
 | `line_comment` | `Option<String>` | Trailing comment text (without `#`); `None` if absent or empty |
 
 ### `CommentMatch`
 
-Returned by [`comment_matches_ref`] after comparing `line_comment` against `git_ref`:
+Returned by `scan_comment_match` after comparing `line_comment` against `git_ref`:
 
 | Variant | Meaning |
 |---------|---------|
@@ -142,39 +75,6 @@ Returned by [`comment_matches_ref`] after comparing `line_comment` against `git_
 | `Mismatch { comment, expected }` | Comment is present but does not match |
 
 ## Assumptions and design decisions
-
-### Workflow and action discovery
-
-`src/discovery.rs` selects files before the engine parses them.
-With no explicit paths, `resolve_workflow_paths` looks in three places:
-
-| Location | Files |
-|----------|-------|
-| `.github/workflows/` | `.yml` and `.yaml` files directly in this directory |
-| Repository root | `action.yml` and `action.yaml` |
-| `.github/actions/` and its subdirectories | Only `action.yml` and `action.yaml` |
-
-Default discovery skips directory symlinks. It finds action manifests even if
-`.github/workflows/` does not exist.
-
-Explicit paths replace the defaults. You can specify any `.yml` or `.yaml` file,
-including an action manifest elsewhere in the repository. A directory selects only the
-YAML files directly inside it. Discovery sorts the paths and removes duplicates.
-
-### Composite action manifests
-
-A composite action groups steps in an action manifest. If `runs.using` is `composite`,
-`parse_workflow` reads `runs.steps[*].uses` in step order. It skips `run:` scripts
-and ignores `runs` for other action types.
-
-The engine assigns composite steps the job ID `runs` and no job name.
-The top-level action name stays in `WorkflowDocument.name`. Each reference keeps
-its step name and zero-based index in `runs.steps`. The index counts script steps too.
-
-Workflow and composite steps share the same reference classification and
-[line tracking](#line-tracking). The engine records local references such as
-`./.github/actions/setup` without opening other files. During a repository scan, the
-[scan layer](scan.md#cli-workflow-targets) follows those calls to find additional manifests.
 
 ### `uses:` forms supported
 
@@ -191,7 +91,7 @@ sub-paths do not follow that naming convention.
 
 Local reusable workflow calls have no owner, repository, or required ref. They remain in the
 parsed reference inventory but are not candidates for remote GitHub resolution. Remote reusable
-workflow calls include the owner, repository, and ref. The scanner can update these calls at the job level.
+workflow calls include owner, repository, and ref components and remain primary audit targets.
 
 ### Job-level `uses:` (reusable workflows)
 
@@ -204,57 +104,26 @@ Reference: [GitHub docs - reusing workflows](https://docs.github.com/en/actions/
 **Assumption:** Job-level `uses` always refers to a reusable workflow, never a regular
 action. The GHA schema enforces this.
 
-### Inline comment extraction (Renovate-style pinning)
+### Source lines and comments
 
-`serde_yaml` discards comments. The engine reads the original line to recover the
-comment in `ActionReference::line_comment`. A comment starts with `#` after
-whitespace outside the value. The engine trims the comment and treats an empty
-comment as `None`. A `#` inside a quoted value belongs to the value.
+The engine matches each YAML value to its source position. Only a standalone
+`uses:` or `- uses:` key with a complete matching value gets a writable line.
+An identical value in a script or another step does not count. A flow mapping
+or alias can still appear in the report without a line. If an update needs
+that line, the scanner reports `ResolutionFailed`.
 
-Keep the entire comment for stale-line checks. Only the first word can supply a version.
-For example, `# v4.2.0 build only` names `v4.2.0`. Apply changes the pin and that word in the original line.
-It preserves the spacing and the rest of the comment. A note without a version stays in place when a version is inserted.
-The engine recognizes a prerelease such as `v4.1.0-rc.1` in a comment even though the planner selects only stable updates.
+A comment starts with `#` after whitespace outside the value. The engine trims
+it and treats an empty comment as absent. A quoted `#` belongs to the value.
+A version at the start of the comment describes the pin. A note after that
+version is not part of the Git ref. For example, `# v4.2.0   keep this`
+becomes `# v4.3.0   keep this`. A note alone is not a version mismatch.
+Apply reads and parses the file again before changing any line.
 
-**Matching via `comment_matches_ref`:**
+### YAML and job order
 
-| Input | Result |
-|-------|--------|
-| No `line_comment` | `NoComment` |
-| Exact ref comment or leading version equal to `git_ref` | `Match` |
-| Full or short SHA with a leading version comment | `Match` pending the scan’s provenance check |
-| `pin_kind == FullSha` and `line_comment` contains `git_ref` | `Match` |
-| Anything else | `Mismatch { comment, expected }` |
-
-### Line tracking
-
-`serde_yaml` can borrow a plain or unescaped quoted value from the input.
-The engine records the start position of each borrowed `uses:` value.
-It then scans standalone `uses:` and `- uses:` lines once.
-Both the start position and the value must match before the engine records a line number and comment.
-Repeated values have distinct positions. Text inside a `run:` script cannot claim the line of a real reference.
-
-If the parser must copy the value, the engine keeps the reference without a line number.
-The same rule applies to flow mappings and shared positions such as YAML aliases.
-If an update needs a line that the engine cannot locate, the scanner reports `ResolutionFailed`.
-Apply parses the file again to make sure that the line still belongs to the same job.
-
-### YAML library choice
-
-Uses `serde_yaml 0.9.x` (wraps `unsafe-libyaml`, YAML 1.2 subset).
-
-**Known:** `serde_yaml 0.9` is marked deprecated upstream. It remains functional and is
-the most widely deployed Rust YAML+serde integration. Migration path when needed:
-- `serde_yaml_ng` (community continuation of 0.9) - drop-in swap
-- `marked_yaml` - adds source location support at the cost of a different deserialization model
-
-The parser reads only `name`, `jobs`, and `runs` at the top level. It ignores the
-`on:` trigger key, so YAML 1.1 boolean parsing of `on` does not affect the result.
-
-### IndexMap for job order
-
-`jobs:` is deserialized into `IndexMap<String, RawJob>` (from the `indexmap` crate) to
-preserve document order in reports and the update screen.
+Blood's `yaml` package preserves mapping order. The parser rejects duplicate keys
+and checks aliases. Only `runs.using: composite` contributes action steps.
+A multiline or escaped value can lack a source line. Apply refuses to write those values.
 
 ### SHA threshold
 
@@ -276,11 +145,6 @@ This is intentional and documented as a future refinement.
 
 These questions need owner decisions before the affected feature can be built.
 Update this section as decisions are made.
-
-### OQ-1: Composite `action.yml` files
-
-Decision: Use `parse_workflow` and `WorkflowDocument` for both workflows and
-[composite action manifests](#composite-action-manifests).
 
 ### OQ-2: Reusable workflows vs. regular actions - same type or separate?
 
@@ -324,9 +188,8 @@ this comment so the audit layer can verify or update it?
 **Decision (2026-06-27):** Yes - implemented.
 
 - `ActionReference::line_comment: Option<String>` stores the comment text (without `#`).
-- `comment_matches_ref(&ActionReference) -> CommentMatch` compares it against `git_ref`.
-- The raw comment text plus `line` is sufficient for the apply layer to patch
-  the comment in-place.
+- `scan_comment_match` compares it against `git_ref`.
+- Apply also checks the job, step and original value.
 
 ### OQ-6: Column / byte offset
 
@@ -349,17 +212,15 @@ engine. Tier table:
 | `ReferenceKind` | Audit tier | Update |
 |-----------------|-----------|--------|
 | `Action` | Primary — full pin checks | Yes |
-| `ReusableWorkflow` | Primary for remote calls, secondary for local calls | Remote job-level calls only |
+| `ReusableWorkflow` | Primary for remote calls | Remote job calls only |
 | `Docker` | Secondary — tag/digest warnings | No |
 | `LocalAction` | Secondary — inventory only | No |
-
-`AuditTier` enum and `ReferenceKind::audit_tier()` / `ReferenceKind::is_updatable()`
-are type-level hooks for this classification. No config flags (`include_local`,
-`include_docker`) are needed in this iteration.
 
 ## Future hooks
 
 These integration points are intentionally left unimplemented:
 
+- **File discovery** - locating `*.yml` files under `.github/workflows/` belongs in a
+  higher-level layer, not the engine.
 - **GitHub API / version resolution** - no network calls from the engine, ever.
 - **Caching** - the engine is stateless; caching wraps it from the outside.

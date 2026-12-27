@@ -1,0 +1,100 @@
+namespace actioneer
+
+priv enum TuiPhase {
+    Scanning,
+    Ready { scan: Scan },
+    Failed { message: str },
+}
+
+priv struct TuiApp {
+    priv phase: TuiPhase = .Scanning
+    priv level: UpdateLevel = .Minor
+    priv list: TuiList = TuiList {}
+    priv tick: u64 = 0
+    priv revision: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum TuiExit { Cancel, Submit }
+
+priv struct InteractiveUpdate {
+    pub scan: Scan
+    pub selected: Vec<u64>
+}
+
+priv fn tui_spinner_frame(tick: u64) -> str {
+    let frames: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    frames[tick % frames.len()].clone()
+}
+
+priv fn tui_tick(mut app: TuiApp) {
+    app.tick += 1
+    app.revision += 1
+}
+
+priv fn tui_finish_scan(mut app: TuiApp, move result: Result<Scan, str>) {
+    app.phase = match move result {
+        .Ok(scan) => {
+            app.list = tui_list(scan.rows)
+            .Ready(move scan)
+        },
+        .Err(message) => .Failed(move message),
+    }
+    app.revision += 1
+}
+
+priv fn tui_event(mut app: TuiApp, event: terminal.Event) -> Option<TuiExit> {
+    let .Key { code, mods, kind, .. } = event else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if code == 'q' || code == terminal.KEY_ESCAPE || (code == 'c' && mods == terminal.MOD_CTRL) {
+        return .Some(.Cancel)
+    }
+    if mods != 0 || app.list.viewport == 0 { return .None }
+    let .Ready(scan) = app.phase else { return .None }
+    let .Some(line) = app.list.lines.get_cloned(app.list.focus) else { return .None }
+    if tui_move_target(app.list, code) is .Some(target) {
+        let before = app.list.focus
+        tui_focus_row(mut app.list, target)
+        if before == app.list.focus && !app.list.prompt { return .None }
+    } else if kind == terminal.KEY_REPEAT {
+        // Holding a movement key is useful; repeating a toggle or submit isn't.
+        return .None
+    } else if code == 'a' {
+        if app.list.selected.len() == scan.rows.len() { return .None }
+        for i in 0..scan.rows.len() { let _ = app.list.selected.insert(i) }
+    } else if code == 'n' {
+        if app.list.selected.is_empty() && !app.list.prompt { return .None }
+        app.list.selected = Set.new()
+    } else if code == ' ' || code == terminal.KEY_ENTER {
+        match line {
+            .Header { first, .. } => {
+                tui_toggle(mut app.list.collapsed, first)
+                tui_rebuild(mut app.list, scan.rows)
+            },
+            .Action(index) if code == ' ' => tui_toggle(mut app.list.selected, index),
+            .Action(_) => {
+                if !app.list.selected.is_empty() { return .Some(.Submit) }
+                if !app.list.prompt { app.revision += 1 }
+                app.list.prompt = true
+                return .None
+            },
+            .Spacer => return .None,
+        }
+    } else {
+        return .None
+    }
+    app.list.prompt = false
+    app.revision += 1
+    .None
+}
+
+priv fn tui_finish_update(move app: TuiApp, exit: TuiExit) -> Result<Option<InteractiveUpdate>, str> {
+    match move app.phase {
+        .Failed(message) => .Err("scan failed: $message"),
+        .Ready(scan) if exit == .Submit => {
+            let selected = [i for i in 0..scan.rows.len() if app.list.selected.contains(i)]
+            .Ok(.Some(InteractiveUpdate { scan, selected }))
+        },
+        _ => .Ok(.None),
+    }
+}

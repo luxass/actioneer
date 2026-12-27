@@ -1,0 +1,82 @@
+namespace actioneer
+
+// Keep the written tag for display and provenance, and parse its update range once.
+priv struct WrittenPin {
+    tag: str
+    version: VersionPin
+}
+
+priv enum VersionPin { Unknown, Floating(VersionLine), Exact(semver.Version) }
+
+priv fn written_pin(reference: ActionReference) -> WrittenPin {
+    let tag = scan_written_pin(reference)
+    let version: VersionPin = if version_line(tag) is .Some(line) { .Floating(line) }
+        else if scan_stable_version(tag) is .Some(exact) { .Exact(exact) }
+        else { .Unknown }
+    WrittenPin { tag, version }
+}
+
+priv fn scan_is_sha(reference: ActionReference) -> bool {
+    reference.pin_kind == .FullSha || reference.pin_kind == .ShortSha
+}
+
+priv fn scan_written_pin(reference: ActionReference) -> str {
+    if scan_is_sha(reference) { return comment_version(reference) ?? "" }
+    if reference.pin_kind == .Tag { return reference.git_ref.clone() ?? "" }
+    ""
+}
+
+priv fn scan_unprefixed(tag: str) -> str {
+    if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag.clone() }
+}
+
+priv fn scan_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { return false }
+    }
+    !text.is_empty()
+}
+
+@derive(Copy, Eq)
+priv struct VersionLine {
+    major: u64
+    minor: Option<u64> = .None
+}
+
+priv fn version_line(tag: str) -> Option<VersionLine> {
+    if !tag.starts_with("v") { return .None }
+    let dot = tag.find(".") ?? tag.len()
+    if !scan_digits(tag[1..dot]) { return .None }
+    let major = std.num.parse_u64(tag[1..dot]) ?? return .None
+    if dot == tag.len() { return .Some(VersionLine { major }) }
+    if !scan_digits(tag[dot + 1..]) { return .None }
+    let minor = std.num.parse_u64(tag[dot + 1..]) ?? return .None
+    .Some(VersionLine { major, minor: .Some(minor) })
+}
+
+// A leading version describes the pin. The rest is a human note, not a Git ref.
+priv fn comment_version(reference: ActionReference) -> Option<str> {
+    let .Some(comment) = reference.line_comment else { return .None }
+    let (_, end) = std.text.next_word(comment, 0)
+    let token = comment[..end].clone()
+    if version_line(token).is_some() || (try semver.Version.parse(scan_unprefixed(token))).is_ok() {
+        return .Some(token)
+    }
+    .None
+}
+
+priv fn scan_stable_version(tag: str) -> Option<semver.Version> {
+    if !tag.starts_with("v") { return .None }
+    let .Ok(version) = try semver.Version.parse(scan_unprefixed(tag)) else { return .None }
+    if version.is_prerelease() { return .None }
+    .Some(version)
+}
+
+priv fn scan_comment_match(reference: ActionReference) -> CommentMatch {
+    let .Some(comment) = reference.line_comment else { return .NoComment }
+    if reference.git_ref is .Some(pin) {
+        if comment == pin || (reference.pin_kind == .FullSha && comment.contains(pin)) { return .Match }
+        if comment_version(reference) is .Some(version) && (scan_is_sha(reference) || version == pin) { return .Match }
+    }
+    .Mismatch { comment: comment.clone(), expected: (reference.git_ref ?? "").clone() }
+}

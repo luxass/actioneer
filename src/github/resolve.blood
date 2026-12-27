@@ -1,0 +1,130 @@
+namespace actioneer
+
+/// Full SHAs resolve locally. Tags, branches and abbreviated SHAs share the disk cache policy.
+priv fn github_resolve_ref(config: Config, owner: str, repo: str, git_ref: str) -> ResolvedRef
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    github_resolve_ref_with_tags(config, owner, repo, git_ref, Map.new())?
+}
+
+/// An individual cached ref takes precedence. An empty map means no index was preloaded:
+/// only offline tag lookups then consult the repository's tags/index.json.
+priv fn github_resolve_ref_with_tags(config: Config, owner: str, repo: str, git_ref: str, tags: Map<str, str>, auth: GithubAuth = .Direct) -> ResolvedRef
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    let kind = github_ref_kind(git_ref)
+    if kind == .Sha && git_ref.len() == 40 {
+        github_validate_repository(owner, repo)?
+        return ResolvedRef { sha: git_ref.clone(), ref_kind: .Sha }
+    }
+    let encoded = github_encoded_ref(git_ref)?
+    let prefix: Option<str> = if kind == .Sha { .Some(git_ref.clone()) } else { .None }
+    let ref = CacheRef { dir: github_ref_namespace(kind), name: git_ref.clone() }
+    let path = github_ref_cache_path(config, owner, repo, ref)?
+    if github_read_cache<GithubCachedRef>(path)? is .Some(entry) &&
+        github_cache_usable(entry.fetched_at, github_now_seconds(), config.offline) {
+        if github_cached_ref_kind(entry)? != kind {
+            fail github_invalid_data("cached ref kind does not match the request")
+        }
+        github_validate_sha(entry.sha, prefix)?
+        return ResolvedRef { sha: entry.sha, ref_kind: kind, published_at: entry.published_at }
+    }
+    if kind == .Tag {
+        let indexed = if tags.is_empty() && config.offline {
+            github_list_tags(config, owner, repo, auth)?.get_cloned(git_ref)
+        } else {
+            tags.get_cloned(git_ref)
+        }
+        if indexed is .Some(sha) { return ResolvedRef { sha, ref_kind: .Tag } }
+    }
+    let api = github_api(config, auth)?
+    let sha = github_fetch_sha(api, "$owner/$repo", git_ref, kind, encoded)?
+    github_validate_sha(sha, prefix)?
+    if path is .Some(file) {
+        github_write_cache(file, GithubCachedRef {
+            sha: sha.clone(),
+            ref_kind: github_ref_kind_display(kind),
+            fetched_at: github_now_seconds(),
+        })?
+    }
+    ResolvedRef { sha, ref_kind: kind }
+}
+
+priv fn github_fetch_sha(api: GithubApi, repository: str, git_ref: str, kind: RefKind, encoded: str) -> str
+    needs { std.sys.Process } fails { GithubError } {
+    let subject = "$repository@$git_ref"
+    if kind == .Sha {
+        return github_get<GithubCommitResponse>(api, "$repository/commits/$encoded", subject)?.sha
+    }
+    let endpoint = "$repository/git/ref/${github_ref_namespace(kind)}/$encoded"
+    let object = github_get<GithubRefResponse>(api, endpoint, subject)?.object
+    if kind == .Tag && object.r#type == "tag" {
+        github_validate_sha(object.sha)?
+        object = github_get<GithubRefResponse>(api, "$repository/git/tags/${object.sha}", subject)?.object
+    }
+    if object.r#type != "commit" { fail github_invalid_data("expected a commit object") }
+    object.sha
+}
+
+// Use the raw page size, before filtering releases or merging duplicate tags. Never
+// publish a partial index if a later page fails.
+priv fn github_fetch_index_items<T: std.Json>(config: Config, owner: str, repo: str, resource: str, auth: GithubAuth) -> Vec<T>
+    needs { std.sys.Env, std.sys.Process } fails { GithubError } {
+    let api = github_api(config, auth)?
+    let items: Vec<T> = []
+    for page in 1..=10 {
+        let endpoint = "$owner/$repo/$resource?per_page=100&page=$page"
+        let batch = github_get<Vec<T>>(api, endpoint, "$owner/$repo")?
+        let last = batch.len() < 100
+        items.append_move(move batch)
+        if last { break }
+    }
+    items
+}
+
+/// The repository tag index maps tag names to full commit SHAs, not tag object SHAs.
+priv fn github_list_tags(config: Config, owner: str, repo: str, auth: GithubAuth = .Direct) -> Map<str, str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    let path = github_cache_path(config, owner, repo, "tags/index.json")?
+    if github_read_cache<GithubTagsIndex>(path)? is .Some(index) &&
+        github_cache_usable(index.fetched_at, github_now_seconds(), config.offline) {
+        for sha in index.tags.values_view() { github_validate_sha(sha)? }
+        return index.tags
+    }
+    let items = github_fetch_index_items<GithubTagItem>(config, owner, repo, "tags", auth)?
+    let tags: Map<str, str> = Map.with_capacity(items.len())
+    for item in move items {
+        github_validate_sha(item.commit.sha)?
+        tags.insert(item.name, item.commit.sha)
+    }
+    let .Some(file) = path else { return tags }
+    let index = GithubTagsIndex { tags, fetched_at: github_now_seconds() }
+    github_write_cache(file, index)?
+    index.tags
+}
+
+priv fn github_list_releases(config: Config, owner: str, repo: str, auth: GithubAuth = .Direct) -> Vec<Release>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    let path = github_cache_path(config, owner, repo, "releases/index.json")?
+    if github_read_cache<GithubReleasesIndex>(path)? is .Some(index) &&
+        github_cache_usable(index.fetched_at, github_now_seconds(), config.offline) {
+        return index.releases
+    }
+    let items = github_fetch_index_items<GithubReleaseItem>(config, owner, repo, "releases", auth)?
+    let releases: Vec<Release> = []
+    github_append_published(mut releases, items)
+    let .Some(file) = path else { return releases }
+    let index = GithubReleasesIndex { releases, fetched_at: github_now_seconds() }
+    github_write_cache(file, index)?
+    index.releases
+}
+
+priv fn github_append_published(mut releases: Vec<Release>, batch: Vec<GithubReleaseItem>) {
+    for item in batch {
+        if item.published_at is .Some(date) {
+            releases.push(Release {
+                tag_name: item.tag_name.clone(),
+                published_at: date.clone(),
+                prerelease: item.prerelease,
+            })
+        }
+    }
+}

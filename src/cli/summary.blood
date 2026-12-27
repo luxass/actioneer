@@ -1,0 +1,43 @@
+namespace actioneer
+
+@derive(Copy)
+priv enum SummaryRole { Workflow, Action, From, To, Dim, Warn, Error, Bold }
+
+priv fn style_summary(enabled: bool, role: SummaryRole, value: str) -> str {
+    if !enabled { return value.clone() }
+    let code = match role {
+        .Workflow => "36",
+        .Action | .Warn => "33",
+        .From => "90",
+        .To => "32",
+        .Dim => "2",
+        .Error => "31",
+        .Bold => "1",
+    }
+    "\x1b[${code}m${terminal.sanitize_visible(value)}\x1b[0m"
+}
+
+priv fn apply_text(report: ApplyReport) -> str needs { std.sys.Stdio, std.sys.Env } {
+    let color = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+    let out = ""
+    if report.dry_run { out.push("${style_summary(color, .Warn, "Dry run — no files modified.")}\n\n") }
+    if report.applied.is_empty() && report.failures.is_empty() { out.push("No updates to apply.\n") }
+    if !report.applied.is_empty() {
+        let verb = if report.dry_run { "Would apply" } else { "Applied" }
+        out.push("${style_summary(color, .Bold, verb)} ${report.applied.len()} update(s):\n\n")
+        for change in report.applied {
+            let name = workflow_label(change.workflow_path)
+            let location = style_summary(color, .Workflow, "$name:${change.line}")
+            let action = style_summary(color, .Action, change.action)
+            let before = style_summary(color, .From, change.from)
+            let after = style_summary(color, .To, change.to)
+            let arrow = style_summary(color, .Dim, "→")
+            out.push("  $location  $action  $before $arrow $after\n")
+        }
+    }
+    if !report.failures.is_empty() {
+        out.push("\n${style_summary(color, .Error, "${report.failures.len()} update(s) failed:")}\n")
+        for failure in report.failures { out.push("  ${workflow_label(failure.workflow_path)}:${failure.line}  ${failure.message}\n") }
+    }
+    out
+}

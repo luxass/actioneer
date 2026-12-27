@@ -1,0 +1,130 @@
+namespace actioneer
+
+priv fn github_token() -> str needs { std.sys.Env, std.sys.Process } {
+    let token = (std.sys.Env.var("GITHUB_TOKEN") ?? "").trim()
+    if !token.is_empty() { return token }
+    let cmd = std.sys.command("gh")
+    cmd.args = ["auth", "token"]
+    cmd.timeout_ns = 5000000000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    output.stdout.trim()
+}
+
+// A scan's repositories share one lazy token lookup, including an anonymous result.
+@derive(Copy)
+priv enum GithubAuth { Direct, Shared(view std.sync.Mutex<Option<str>>) }
+
+priv fn github_credentials(auth: GithubAuth) -> str needs { std.sys.Env, std.sys.Process } {
+    let .Shared(token) = auth else { return github_token() }
+    token.with { mut slot =>
+        if slot.is_none() { slot = .Some(github_token()) }
+        slot.clone() ?? ""
+    }
+}
+
+priv enum GithubApi {
+    GitHub { token: str },
+    Fixture { base_url: str },
+}
+
+// Construct only on a cache miss. Share the token across pages or a tag dereference.
+priv fn github_api(config: Config, auth: GithubAuth = .Direct) -> GithubApi needs { std.sys.Env, std.sys.Process } fails { GithubError } {
+    if config.offline { fail github_offline_error() }
+    let .Some(base) = config.github_api else { return .GitHub { token: github_credentials(auth) } }
+    if base.contains("@") { fail github_invalid_data("credentials in the API URL are not allowed") }
+    let url = std.url.parse_view(base) catch { std.Malformed { .. } => fail github_invalid_data("invalid API URL") }
+    if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() || url.query.is_some() || url.fragment.is_some() {
+        fail github_invalid_data("invalid API URL")
+    }
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    .Fixture { base_url: base[..end].clone() }
+}
+
+// Disable curlrc, URL globbing and redirects. A fixture cannot carry a token or use a proxy.
+priv fn github_curl_command(api: GithubApi, endpoint: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    let (base, protocols) = match api {
+        .GitHub { .. } => ("https://api.github.com", "=https"),
+        .Fixture { base_url } => (base_url.clone(), "=http,https"),
+    }
+    cmd.args = ["-q", "--silent", "--globoff", "--proto", protocols, "--max-time", "30",
+        "--max-filesize", "16777216", "--header", "Accept: application/vnd.github+json",
+        "--header", "X-GitHub-Api-Version: 2022-11-28", "--user-agent", "actioneer/0.2.0",
+        "--header", "@-", "--write-out", "\n%{http_code}", "--url", "$base/repos/$endpoint"]
+    if api is .Fixture { .. } {
+        cmd.args.push("--noproxy")
+        cmd.args.push("*")
+    }
+    cmd.timeout_ns = 35000000000
+    cmd
+}
+
+// Read headers from stdin, never argv.
+priv fn github_curl(api: GithubApi, endpoint: str) -> str needs { std.sys.Process } fails { GithubError } {
+    let cmd = github_curl_command(api, endpoint)
+    let token = match api { .GitHub { token } => token, .Fixture { .. } => "" }
+    for i in 0..token.len() {
+        if token.byte(i) < 33 || token.byte(i) > 126 {
+            fail GithubError { message: "invalid GitHub token" }
+        }
+    }
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => fail GithubError { kind: .Transport, message: "transport error: could not start curl" },
+    }
+    if !token.is_empty() {
+        child.write_all("Authorization: Bearer $token\n") catch {
+            std.sys.IoError { .. } => {
+                std.sys.PipeChild.abort(move child)
+                fail GithubError { kind: .Transport, message: "transport error: could not send GitHub headers" }
+            },
+        }
+    }
+    let output = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => fail GithubError { kind: .Transport, message: "transport error: curl failed" },
+    }
+    if output.status != .Code(0) { fail GithubError { kind: .Transport, message: "transport error: curl failed" } }
+    output.stdout
+}
+
+priv fn github_offline_error() -> GithubError {
+    GithubError { kind: .Offline, message: "offline mode: no cached response available" }
+}
+
+priv fn github_http_error(status: str, message: str) -> GithubError {
+    let detail = if message.is_empty() { "" } else { ": $message" }
+    GithubError { kind: .Http, message: "GitHub API error (HTTP $status)$detail" }
+}
+
+priv fn github_response_body(output: str, subject: str) -> str fails { GithubError } {
+    let split = output.rfind("\n") catch {
+        NotFound { .. } => fail GithubError { kind: .Transport, message: "transport error: missing HTTP status" },
+    }
+    let status = output[split + 1..]
+    let code = std.num.parse_u64(status) ?? 0
+    if status.len() != 3 || code < 100 {
+        fail GithubError { kind: .Transport, message: "transport error: missing HTTP status" }
+    }
+    if code >= 200 && code < 300 { return output[..split].clone() }
+    match status {
+        "404" => fail GithubError { kind: .NotFound, message: "$subject: ref not found on GitHub" },
+        "403" | "429" => fail GithubError { kind: .RateLimited, message: "GitHub API rate limit exceeded" },
+        _ => fail github_http_error(status, ""),
+    }
+}
+
+priv fn github_get<T: std.Json>(api: GithubApi, endpoint: str, subject: str) -> T
+    needs { std.sys.Process } fails { GithubError } {
+    // A rate limit cancels the repository worker scope, including follow-up pages and tag requests.
+    if std.tasks.scope_cancelled() {
+        fail GithubError { kind: .Transport, message: "GitHub request cancelled" }
+    }
+    let output = github_curl(api, endpoint)?
+    let body = github_response_body(output, subject)?
+    std.json.decode<T>(body) catch {
+        std.json.Bad { .. } => fail GithubError { message: "JSON error: invalid GitHub response" },
+    }
+}

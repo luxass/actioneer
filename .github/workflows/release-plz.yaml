@@ -45,3 +45,6 @@ jobs:
         uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+          # cargo-semver-checks resolves fresh dependencies for the 0.2.0 baseline.
+          # Its tree-sitter-iter dependency now requires Rust 1.97 or newer.
+          RUSTUP_TOOLCHAIN: stable

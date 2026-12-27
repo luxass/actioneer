@@ -136,6 +136,7 @@ pub fn scan_workspace(
         let references = document
             .references
             .into_iter()
+            .filter(|reference| config.selects_reference(reference))
             .map(|reference| ReferenceReport::unresolved(&path, reference))
             .collect();
         workflows.push(WorkflowReport {

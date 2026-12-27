@@ -104,6 +104,31 @@ If GitHub reports a rate limit, the scan stops. For other lookup failures,
 Run `actioneer audit` with the same paths and options to see which references failed.
 The interactive screen still lets you select individual updates.
 
+## Filtering actions and reusable workflows
+
+Use `--include` and `--exclude` to select remote `uses:` references.
+Use `PATH` arguments to limit which files Actioneer reads and edits.
+
+```sh
+actioneer audit --include 'actions/*' --exclude actions/cache/save
+actioneer update .github/workflows/ci.yml --include actions/cache --include org/ci/.github/workflows/deploy.yml --dry-run
+```
+
+`actions/cache` matches the repository and all its subpaths. `actions/cache/save` matches only that action.
+Omit the `@ref`. The `*` wildcard matches zero or more characters. Quote wildcard patterns so the shell passes them to Actioneer.
+
+Repeat either flag before or after `audit` or `update`. If you supply includes, a reference must match at least one of them.
+Exclusions always win. Actioneer skips lookups for filtered references, so their lookup failures cannot block `--apply`.
+
+To set defaults, add nonempty lists to `.github/actioneer.toml`:
+
+```toml
+include = ["actions/*", "org/ci/.github/workflows/*.yml"]
+exclude = ["actions/cache/save"]
+```
+
+Each flag replaces only its own list. For example, `--include actions/cache` keeps the exclusion for `actions/cache/save`.
+
 ## Configuration
 
 An optional `.github/actioneer.toml` supplies defaults. Command-line options

@@ -25,7 +25,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    cfg.apply_overrides(&cli.config);
+    cfg.apply_overrides(&cli.config_args());
     if let Err(e) = cfg.validate() {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;

@@ -540,6 +540,66 @@ fn composite_actions_are_scanned_once_and_explicit_targets_never_expand() {
 }
 
 #[test]
+fn selectors_skip_lookups_and_edits_without_changing_local_action_discovery() {
+    let untouched = concat!(
+        "      - uses: ./tools/build\n",
+        "      - uses: org/tools/save@v4.1.0\n",
+        "      - uses: org/tools/save@v9\n",
+        "      - uses: org/broken@v1\n",
+        "      - uses: other/tools@v1\n",
+    );
+    let root = workspace(1, &format!("{MIXED}{untouched}"));
+    let manifest = root.path().join("tools/build/action.yml");
+    let build = "runs:\n  using: composite\n  steps:\n    - uses: org/tools/build@v4.1.0\n";
+    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    fs::write(&manifest, build).unwrap();
+    fs::write(
+        root.path().join(".github/actioneer.toml"),
+        "pin = 'tag'\ninclude = ['org/*']\nexclude = ['org/broken', 'org/tools/save']\n",
+    )
+    .unwrap();
+    let server = MockGitHub::serve(&[
+        (CURRENT, 200, OLD),
+        (TARGET, 200, NEW),
+        (RELEASES, 200, LIST),
+        ("/repos/org/broken/git/ref/tags/v1", 429, "rate limited"),
+    ]);
+    let config = actioneer::config::load(root.path()).unwrap();
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    server.assert_requests(&[CURRENT, RELEASES, TARGET]);
+    assert_eq!(report.stats.references, 4);
+    assert_eq!(report.stats.planned, 4);
+    assert_eq!(
+        cli(&root, &["audit"], 0),
+        serde_json::to_value(&report).unwrap()
+    );
+
+    let excluded = cli(
+        &root,
+        &["update", "--include", "org/tools/save", "--apply"],
+        0,
+    );
+    assert_eq!(excluded["applied"], serde_json::json!([]));
+    let plan = cli(&root, &["update", ".github/workflows"], 0);
+    assert_eq!(plan.as_array().unwrap().len(), 3);
+    let applied = cli(&root, &["update", ".github/workflows", "--apply"], 0);
+    assert_eq!(applied["applied"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        fs::read_to_string(root.path().join(".github/workflows/ci-000.yml")).unwrap(),
+        format!("{}{untouched}", MIXED.replace("v4.1.0", "v4.2.0"))
+    );
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), build);
+
+    let applied = cli(&root, &["--include", "org/tools/build", "--apply"], 0);
+    assert_eq!(applied["applied"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fs::read_to_string(manifest).unwrap(),
+        build.replace("v4.1.0", "v4.2.0")
+    );
+}
+
+#[test]
 fn mixed_workflow_audit_preview_apply_and_rescan_agree() {
     let root = workspace(1, MIXED);
     let path = root.path().join(".github/workflows/ci-000.yml");

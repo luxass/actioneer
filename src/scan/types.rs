@@ -152,7 +152,7 @@ pub struct WorkflowReport {
 pub struct ScanStats {
     /// Number of workflow files and action manifests scanned.
     pub workflows: usize,
-    /// Total number of parsed `uses:` references.
+    /// Number of `uses:` references that pass the action selectors.
     pub references: usize,
     /// References receiving full primary audit rules.
     pub primary: usize,

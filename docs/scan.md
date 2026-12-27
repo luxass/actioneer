@@ -233,6 +233,8 @@ A dry run performs the same comparisons without writing any files.
 
 The rich picker uses `rewrite_uses_line` to preview a change against the scanned line.
 Apply uses the same function on the verified line from disk. It never writes the preview text directly.
+For [single-line mappings](engine.md#line-tracking), edit only the direct `uses:` value.
+Place a version comment after the closing `}` or `]` so it does not hide other fields or delimiters.
 
 SHA mode writes `@<sha> # <version>`. Tag mode writes `@<tag>` and updates only a leading version in an existing comment.
 Replace the value and comment spans in the original line. Keep any note after the version, including its spacing.

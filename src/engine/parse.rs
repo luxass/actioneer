@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{
     ActionReference, ParseError, QuoteStyle, WorkflowDocument, reference::parse_uses,
-    uses_line::split,
+    split_source_line,
 };
 
 /// Parse a GitHub Actions workflow or action manifest from its raw YAML content.
@@ -68,7 +68,9 @@ pub fn parse_workflow(content: &str) -> Result<WorkflowDocument, ParseError> {
     }
 
     for (line_no, line) in (1..=u32::MAX).zip(content.lines()) {
-        let Some(uses) = split(line) else { continue };
+        let Some(uses) = split_source_line(line) else {
+            continue;
+        };
         let start = uses.head.len() + usize::from(uses.quote != QuoteStyle::None);
         let position = line[start..].as_ptr().addr();
         if let Some(&Some(index)) = positions.get(&position) {
@@ -144,7 +146,7 @@ mod tests {
     fn unlocatable_reference_does_not_hide_later_repeated_uses() {
         let doc = parse_workflow(concat!(
             "jobs:\n  test:\n    steps:\n",
-            "      - { uses: actions/cache@v4 }\n",
+            "      - uses: \"actions/checkout@v\\u0034\"\n",
             "      - uses: actions/checkout@v4 # first\r\n",
             "      - name: Again\n",
             "        uses: 'actions/checkout@v4' # second",
@@ -170,7 +172,7 @@ mod tests {
             "      - uses: actions/setup-node@v4\n",
         ))
         .unwrap();
-        assert_eq!(doc.references[0].line, None);
+        assert_eq!(doc.references[0].line, Some(4));
         assert_eq!(doc.references[1].line, Some(5));
         assert_eq!(doc.references[1].line_comment.as_deref(), Some("real"));
         assert_eq!(doc.references[2].line, Some(8));

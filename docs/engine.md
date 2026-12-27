@@ -26,7 +26,7 @@ It does **no** I/O, no network requests, and no file discovery.
         │
         ├─ parse_uses() per raw string
         │
-        └─ match borrowed YAML values to standalone source lines
+        └─ match borrowed YAML values to editable source lines
                 │
                 ▼
          WorkflowDocument { name, references: Vec<ActionReference> }
@@ -38,7 +38,7 @@ It does **no** I/O, no network requests, and no file discovery.
 |------|------|
 | `src/engine/mod.rs` | Public types: `ActionReference`, `AuditTier`, `PinKind`, `ReferenceKind`, `WorkflowDocument`, `ParseError`, `CommentMatch`; public functions: `parse_workflow`, `comment_matches_ref` |
 | `src/engine/parse.rs` | `parse_workflow`, borrowed YAML values, and source positions |
-| `src/engine/uses_line.rs` | Split and rebuild standalone `uses:` lines and their comments |
+| `src/engine/uses_line.rs` | Locate and replace a single `uses:` value and its trailing comment |
 | `src/engine/reference.rs` | `parse_uses` + `classify_ref` |
 | `testdata/workflows/` | YAML fixtures for integration tests |
 | `tests/engine.rs` | Integration test suite |
@@ -230,12 +230,20 @@ The engine recognizes a prerelease such as `v4.1.0-rc.1` in a comment even thoug
 
 `serde_yaml` can borrow a plain or unescaped quoted value from the input.
 The engine records the start position of each borrowed `uses:` value.
-It then scans standalone `uses:` and `- uses:` lines once.
+It then scans source lines for standalone `uses:` and `- uses:` entries and these single-line forms:
+
+- A step mapping: `- { uses: org/action@v1, with: { token: example } }`
+- A one-step sequence: `steps: [{ uses: org/action@v1 }]`
+- A reusable workflow job: `build: { uses: org/repo/.github/workflows/build.yml@v1 }`
+
+For inline YAML, the engine parses the mapping separately to find its direct `uses:` field.
+The parser does not search for matching text inside a name, input, or script.
 Both the start position and the value must match before the engine records a line number and comment.
 Repeated values have distinct positions. Text inside a `run:` script cannot claim the line of a real reference.
 
 If the parser must copy the value, the engine keeps the reference without a line number.
-The same rule applies to flow mappings and shared positions such as YAML aliases.
+The same rule applies to multi-step inline sequences and shared positions such as YAML aliases.
+The engine does not expand YAML merge keys or rewrite shared anchors.
 If an update needs a line that the engine cannot locate, the scanner reports `ResolutionFailed`.
 Apply parses the file again to make sure that the line still belongs to the same job.
 

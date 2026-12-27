@@ -58,6 +58,84 @@ pub fn split(line: &str) -> Option<UsesLine> {
     })
 }
 
+/// Locate an edit in a complete source line. Unlike the public split/join pair,
+/// the caller keeps the original line and replaces only the value and comment.
+pub(crate) fn split_source_line(line: &str) -> Option<UsesLine> {
+    split(line).or_else(|| split_inline_mapping(line))
+}
+
+/// Accept one complete step or job mapping, or a one-element steps sequence.
+/// Let YAML identify the direct field so nested inputs never supply the span.
+fn split_inline_mapping(line: &str) -> Option<UsesLine> {
+    #[derive(serde::Deserialize)]
+    struct Mapping<'a> {
+        uses: &'a str,
+    }
+
+    if !line.contains("uses:") {
+        return None;
+    }
+    let entry = line.trim_start_matches([' ', '\t']);
+    let (key, body) = if let Some(item) = entry.strip_prefix('-') {
+        ("", after_yaml_space(item)?)
+    } else {
+        let (key, rest) = entry.split_once(':')?;
+        (key, after_yaml_space(rest)?)
+    };
+    let body = body.trim_end();
+    if !body.starts_with(['{', '[']) {
+        return None;
+    }
+    // Only a comment after the closing delimiter belongs to the pin. Parse
+    // the complete prefix below so a delimiter inside quotes cannot match.
+    let marker = body.match_indices('#').find(|(i, _)| {
+        let prefix = &body[..*i];
+        prefix.ends_with([' ', '\t']) && prefix.trim_end().ends_with(['}', ']'])
+    });
+    let (flow, comment) = match marker {
+        Some((index, _)) => {
+            let text = body[index + 1..].trim();
+            (&body[..index], (!text.is_empty()).then(|| text.to_owned()))
+        }
+        None => (body, None),
+    };
+    if !flow.trim_end().ends_with(['}', ']']) {
+        return None;
+    }
+    let field = if flow.starts_with('{') {
+        serde_yaml::from_str::<Mapping<'_>>(flow).ok()?
+    } else if key == "steps" {
+        let [step] = serde_yaml::from_str::<[Mapping<'_>; 1]>(flow).ok()?;
+        step
+    } else {
+        return None;
+    };
+    // A borrowed scalar identifies its exact offset even if a name or input
+    // contains identical text. Reject aliases and nonliteral spellings.
+    let start = field
+        .uses
+        .as_ptr()
+        .addr()
+        .checked_sub(line.as_ptr().addr())?;
+    let prefix = line.get(..start)?;
+    let (head, quote) = if let Some(head) = prefix.strip_suffix('\'') {
+        (head, QuoteStyle::Single)
+    } else if let Some(head) = prefix.strip_suffix('"') {
+        (head, QuoteStyle::Double)
+    } else {
+        (prefix, QuoteStyle::None)
+    };
+    if !head.trim_end().ends_with("uses:") || field.uses.is_empty() {
+        return None;
+    }
+    Some(UsesLine {
+        head: head.to_owned(),
+        value: field.uses.to_owned(),
+        quote,
+        comment,
+    })
+}
+
 impl UsesLine {
     /// Replace the parsed spans from right to left, leaving all other bytes intact.
     pub(crate) fn replace_in(&self, source: &str, value: &str, comment: Option<&str>) -> String {
@@ -133,6 +211,19 @@ mod tests {
         ] {
             assert!(split(line).is_none(), "{line}");
         }
+    }
+
+    #[test]
+    fn inline_edits_keep_quoted_hashes_and_the_outer_comment() {
+        let line =
+            r#"  - { name: 'Release #3', uses: "org/tool@v1", with: { id: 2 } }  #  v1 keep #4"#;
+        let uses = split_source_line(line).unwrap();
+        assert_eq!(uses.quote, QuoteStyle::Double);
+        assert_eq!(uses.comment.as_deref(), Some("v1 keep #4"));
+        assert_eq!(
+            uses.replace_in(line, "org/tool@v2", Some("v2 keep #4")),
+            line.replace("v1", "v2"),
+        );
     }
 
     #[test]

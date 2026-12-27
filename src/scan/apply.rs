@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::atomic_write::write_atomic;
 use crate::config::ActioneerConfig;
-use crate::engine::{ActionReference, UsesLine, parse_workflow, split_uses_line as split};
+use crate::engine::{ActionReference, UsesLine, parse_workflow, split_source_line};
 
 use super::ScanError;
 use super::display::{plan_from_label, plan_to_label};
@@ -189,7 +189,8 @@ fn apply_one_line(
         .get_mut(line_index)
         .ok_or_else(|| format!("line {line_no} no longer exists"))?;
 
-    let uses = split(line).ok_or_else(|| format!("line {line_no} is not a uses: line"))?;
+    let uses =
+        split_source_line(line).ok_or_else(|| format!("line {line_no} is not a uses: line"))?;
 
     if uses.value != action_ref.raw || jobs_by_line.get(&line_no) != Some(&action_ref.job_id) {
         return Err(format!(

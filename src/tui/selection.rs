@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::engine::{PinKind, split_uses_line};
+use crate::engine::{PinKind, split_source_line};
 use crate::scan::{
     ApplyTarget, ScanReport, SourceLines, plan_from_label, rewrite_uses_line, workflow_label,
 };
@@ -60,7 +60,7 @@ pub(super) fn from_report(report: &ScanReport, mut sources: SourceLines) -> Vec<
         let line = source.line.unwrap_or(0);
         let preview = sources.get_mut(path).and_then(|lines| {
             let before = lines.remove(&line)?;
-            let uses = split_uses_line(&before)?;
+            let uses = split_source_line(&before)?;
             let after = rewrite_uses_line(&before, &uses, source, planned);
             Some(LinePreview { before, after })
         });

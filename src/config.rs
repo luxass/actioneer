@@ -212,6 +212,44 @@ impl FromStr for OutputMode {
     }
 }
 
+/// Layout for interactive updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiMode {
+    /// Choose a layout based on the terminal size at launch.
+    #[default]
+    Auto,
+    /// Show updates inline in the terminal.
+    Compact,
+    /// Use the full screen and show a diff for the focused update.
+    Rich,
+}
+
+impl fmt::Display for TuiMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Compact => write!(f, "compact"),
+            Self::Rich => write!(f, "rich"),
+        }
+    }
+}
+
+impl FromStr for TuiMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "compact" => Ok(Self::Compact),
+            "rich" => Ok(Self::Rich),
+            _ => Err(format!(
+                "unknown TUI mode {s:?}; expected \"auto\", \"compact\", or \"rich\""
+            )),
+        }
+    }
+}
+
 /// Top-level configuration for actioneer.
 ///
 /// All fields have sensible defaults so the config file is entirely optional.
@@ -233,6 +271,8 @@ pub struct ActioneerConfig {
     pub no_cache: bool,
     /// Non-interactive output mode; `None` selects the update TUI.
     pub mode: Option<OutputMode>,
+    /// Layout to use only when running the update TUI.
+    pub tui: TuiMode,
     /// Whether all planned changes should be applied.
     #[serde(default)]
     pub apply: bool,
@@ -272,6 +312,9 @@ impl ActioneerConfig {
         }
         if args.mode.is_some() {
             self.mode = args.mode;
+        }
+        if let Some(tui) = args.tui {
+            self.tui = tui;
         }
         if let Some(apply) = args.apply {
             self.apply = apply;

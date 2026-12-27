@@ -1,7 +1,15 @@
 use std::path::{Path, PathBuf};
 
-use crate::config::ActioneerConfig;
-use crate::scan::{ApplyTarget, ScanReport, plan_from_label, plan_to_label, workflow_label};
+use crate::engine::{PinKind, split_uses_line};
+use crate::scan::{
+    ApplyTarget, ScanReport, SourceLines, plan_from_label, rewrite_uses_line, workflow_label,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinePreview {
+    pub(super) before: String,
+    pub(super) after: String,
+}
 
 /// One planned update within a workflow group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +18,8 @@ pub(super) struct SelectableItem {
     pub(super) action: String,
     pub(super) from_label: String,
     pub(super) to_label: String,
+    pub(super) pin_hint: &'static str,
+    pub(super) preview: Option<LinePreview>,
     pub(super) selected: bool,
 }
 
@@ -37,7 +47,7 @@ impl SelectableItem {
 }
 
 /// Build collapsible workflow groups from a scan report (items start unselected).
-pub(super) fn from_report(report: &ScanReport, config: &ActioneerConfig) -> Vec<WorkflowGroup> {
+pub(super) fn from_report(report: &ScanReport, mut sources: SourceLines) -> Vec<WorkflowGroup> {
     let mut groups: Vec<WorkflowGroup> = Vec::new();
 
     for (path, reference) in report.planned_changes() {
@@ -47,11 +57,46 @@ pub(super) fn from_report(report: &ScanReport, config: &ActioneerConfig) -> Vec<
             .raw
             .split_once('@')
             .map_or(source.raw.as_str(), |(name, _)| name);
+        let line = source.line.unwrap_or(0);
+        let preview = sources.get_mut(path).and_then(|lines| {
+            let before = lines.remove(&line)?;
+            let uses = split_uses_line(&before)?;
+            let after = rewrite_uses_line(&before, &uses, source, planned);
+            Some(LinePreview { before, after })
+        });
+        let from_sha = matches!(source.pin_kind, PinKind::FullSha | PinKind::ShortSha);
+        let pin_hint = if planned.to_comment.is_some() {
+            "SHA"
+        } else if from_sha {
+            "tag"
+        } else {
+            ""
+        };
+        let mut from_label = planned
+            .from_version
+            .clone()
+            .unwrap_or_else(|| plan_from_label(&reference.resolved, planned));
+        let mut to_label = planned
+            .to_comment
+            .as_ref()
+            .unwrap_or(&planned.to_ref)
+            .clone();
+        // A re-pin can change the commit without changing the release number.
+        if from_label == to_label {
+            if from_sha {
+                from_label = planned.from_ref.chars().take(8).collect();
+            }
+            if planned.to_comment.is_some() {
+                to_label = planned.to_ref.chars().take(8).collect();
+            }
+        }
         let item = SelectableItem {
-            line: source.line.unwrap_or(0),
+            line,
             action: action.to_owned(),
-            from_label: plan_from_label(&reference.resolved, planned),
-            to_label: plan_to_label(planned, config.pin),
+            from_label,
+            to_label,
+            pin_hint,
+            preview,
             selected: false,
         };
 
@@ -81,8 +126,6 @@ pub(super) mod tests {
         LocatedReference, PlanReason, PlannedChange, ReferenceReport, ResolvedReference,
         ScanReport, ScanStats, WorkflowReport,
     };
-
-    use crate::config::ActioneerConfig;
 
     use super::*;
 
@@ -142,18 +185,29 @@ pub(super) mod tests {
 
     #[test]
     fn from_report_starts_unselected() {
-        let groups = from_report(
-            &sample_report(),
-            &ActioneerConfig {
-                pin: crate::config::PinMode::Tag,
-                ..Default::default()
-            },
-        );
+        let groups = from_report(&sample_report(), SourceLines::new());
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].items.len(), 1);
         assert!(!groups[0].items[0].selected);
         assert_eq!(groups[0].items[0].action, "actions/checkout");
         assert_eq!(groups[0].items[0].to_label, "v4.2.0");
+    }
+
+    #[test]
+    fn a_repin_shows_two_distinct_commits_instead_of_the_same_version_twice() {
+        let mut report = sample_report();
+        let reference = &mut report.workflows[0].references[0];
+        reference.resolved.located.reference.pin_kind = PinKind::FullSha;
+        let plan = reference.planned.as_mut().unwrap();
+        plan.from_ref = "a".repeat(40);
+        plan.from_version = Some("v4.2.0".into());
+        plan.to_ref = "b".repeat(40);
+        plan.to_comment = Some("v4.2.0".into());
+        let groups = from_report(&report, SourceLines::new());
+        let item = &groups[0].items[0];
+        assert_eq!(item.from_label, "aaaaaaaa");
+        assert_eq!(item.to_label, "bbbbbbbb");
+        assert_eq!(item.pin_hint, "SHA");
     }
 
     #[test]
@@ -200,13 +254,7 @@ pub(super) mod tests {
         });
         report.stats.planned = 2;
 
-        let groups = from_report(
-            &report,
-            &ActioneerConfig {
-                pin: crate::config::PinMode::Tag,
-                ..Default::default()
-            },
-        );
+        let groups = from_report(&report, SourceLines::new());
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].items.len(), 2);
@@ -260,13 +308,7 @@ pub(super) mod tests {
         });
         report.stats.planned = 2;
 
-        let groups = from_report(
-            &report,
-            &ActioneerConfig {
-                pin: crate::config::PinMode::Tag,
-                ..Default::default()
-            },
-        );
+        let groups = from_report(&report, SourceLines::new());
 
         assert_eq!(groups.len(), 2);
     }

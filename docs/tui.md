@@ -11,8 +11,9 @@ src/tui/
 ├── selection.rs  workflow groups and selectable rows from ScanReport
 ├── view.rs       display rows, focus, and scrolling
 ├── event.rs      background scan, spinner ticks, and terminal input
+├── inline.rs     compact output and relative cursor movement
 ├── theme.rs      colors and styles
-└── ui.rs         screen layout and rendering
+└── ui.rs         shared list, key hints, and focused preview
 ```
 
 ### Entry points
@@ -29,7 +30,8 @@ If either stream is redirected, the CLI exits with status 1 before scanning and 
 
 ### Scan flow
 
-`EventHandler` runs `scan_workspace` on a background thread. The TUI shows a spinner until the scan finishes.
+`EventHandler` runs the workspace scan on a background thread. The TUI shows a spinner until the scan finishes.
+The rich picker keeps the original `uses:` lines from the scan. The compact picker does not need those lines.
 After the scan, the TUI waits for keyboard input or a resize instead of redrawing on a timer.
 
 The TUI lists only planned updates. It shows separate counts for references blocked by audit rules, updates blocked by the configured update level, and unresolved references.
@@ -49,7 +51,7 @@ The tests can inspect the selected targets without writing files.
 | Role | Use |
 |------|-----|
 | Brand (violet) | `actioneer` header |
-| Accent (sky) | subcommand name, cursor, spinner |
+| Accent (sky) | cursor and spinner |
 | Workflow (cyan) | workflow headers and source locations |
 | Action (amber) | action reference column |
 | From (muted gray) | current pin |
@@ -64,9 +66,12 @@ After the TUI closes, `src/ansi.rs` uses the same colors if stdout is a terminal
 
 Each workflow or action manifest has a header (`▾` expanded, `▸` collapsed with an item count).
 Standard workflows show the filename. Action manifests show their directory so different `action.yml` files remain distinguishable.
-With `--pin auto` the target column shows a version for a tag and a version plus a short commit ID for a SHA.
-The cursor skips blank lines between groups and stops at either end of the list.
-All rows start unselected. The top bar shows the selected count and the total number of planned updates.
+Each update shows the current pin and the proposed pin with an arrow between them.
+When space permits, `SHA` marks a target commit and `tag` marks a change from a commit to a tag.
+If the release number stays the same, short commit IDs show what changes.
+
+The cursor starts on the first update. It skips blank lines between groups and stops at either end of the list.
+All rows start unselected. The header shows the selected count and the total number of planned updates.
 Collapsing a group keeps its selections.
 
 | Key | Action |
@@ -87,17 +92,25 @@ The TUI closes and the CLI prints the summary to stdout.
 
 ## Terminal sizes
 
-The list works in terminals as small as 32 columns by 7 rows. Terminals with at least 64 columns and 16 rows show borders.
-Narrow terminals show fewer key hints.
-Below the minimum size, the TUI accepts only quit keys. Resizing keeps the same row in focus and adjusts the scroll position.
+`--tui auto` chooses a layout at launch. At 80 columns by 18 rows or larger, it opens the rich picker.
+Otherwise, it opens the compact picker. Set `tui` in `.github/actioneer.toml` to change the default.
+The command line takes precedence.
 
-The `From` and `To` columns show the current and target pins. If a version and commit ID do not fit together, the version takes priority.
-Long names keep both ends so you can distinguish action paths and workflow filenames.
-When space permits, the column headings show the workflow file and source line for the focused update.
+- `--tui compact` uses up to 10 rows below the prompt. It keeps the normal terminal screen and shows the focused file and line in the header.
+- `--tui rich` uses the full screen. The header shows the number of files with updates.
+  Below the list, the preview shows the file, line number, original YAML (`-`), and proposed YAML (`+`).
+  Each source line can use two rows. An ellipsis marks omitted text.
+  On a file heading, the preview shows the number of selected updates in that file.
+
+Both layouts use the same keys. Resizing keeps the layout, focus, and selections.
+The rich picker hides the preview below 80 columns or 18 rows. It shows the preview again when space permits.
+Narrow panes show fewer key hints and give priority to the last part of long action paths.
+Below 28 columns or 4 rows, the TUI shows a resize message and accepts only quit keys.
 
 ## Terminal safety
 
-- A state-aware guard tracks raw mode and alternate-screen setup.
+- Both layouts restore the previous terminal input mode on exit.
+- The compact picker clears its rows and restores the cursor. Only the rich picker switches to the alternate screen.
 - Partial initialization and event-loop errors restore every state that was
   successfully entered before returning the error.
 - Normal exits restore explicitly; the guard also restores best-effort during

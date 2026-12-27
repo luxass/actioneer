@@ -33,6 +33,7 @@ pub use types::{
     WorkflowReport,
 };
 
+pub(crate) use apply::rewrite_uses_line;
 pub use apply::{all_planned_targets, apply};
 pub(crate) use display::workflow_label;
 pub use display::{plan_from_label, plan_to_label, truncate_label};
@@ -136,7 +137,20 @@ pub fn scan_workspace(
     config: &ActioneerConfig,
     client: &GitHubClient,
 ) -> Result<ScanReport, ScanError> {
-    let documents = load_documents(root, workflow_paths)?;
+    scan_with_source_lines(root, workflow_paths, config, client, None)
+}
+
+/// The rich picker only needs the original lines of located references, not entire files.
+pub(crate) type SourceLines = BTreeMap<PathBuf, BTreeMap<u32, String>>;
+
+pub(crate) fn scan_with_source_lines(
+    root: &Path,
+    workflow_paths: &[PathBuf],
+    config: &ActioneerConfig,
+    client: &GitHubClient,
+    sources: Option<&mut SourceLines>,
+) -> Result<ScanReport, ScanError> {
+    let documents = load_documents(root, workflow_paths, sources)?;
     // An include that matches nothing in the whole repository is a mistake, such as a misspelled name.
     if workflow_paths.is_empty()
         && let Some(unused) = config.include.iter().find(|selector| {
@@ -268,6 +282,7 @@ fn resolve_repositories(
 fn load_documents(
     root: &Path,
     targets: &[PathBuf],
+    mut sources: Option<&mut SourceLines>,
 ) -> Result<BTreeMap<PathBuf, WorkflowDocument>, ScanError> {
     let mut pending = discovery::resolve_workflow_paths(root, targets)?;
     let mut documents = BTreeMap::new();
@@ -293,6 +308,15 @@ fn load_documents(
                     pending.push(local);
                 }
             }
+        }
+        if let Some(sources) = sources.as_deref_mut() {
+            let lines: Vec<_> = content.lines().collect();
+            let located = document.references.iter().filter_map(|reference| {
+                let number = reference.line?;
+                let line = lines.get(number as usize - 1)?;
+                Some((number, (*line).to_owned()))
+            });
+            sources.insert(path.clone(), located.collect());
         }
         documents.insert(path, document);
     }

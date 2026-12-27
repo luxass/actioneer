@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::atomic_write::write_atomic;
 use crate::config::ActioneerConfig;
-use crate::engine::{parse_workflow, split_uses_line as split};
+use crate::engine::{ActionReference, UsesLine, parse_workflow, split_uses_line as split};
 
 use super::ScanError;
 use super::display::{plan_from_label, plan_to_label};
@@ -202,9 +202,7 @@ fn apply_one_line(
         return Err(format!("comment on line {line_no} changed since scan"));
     }
 
-    let new_value = target_value(action_ref.raw.as_str(), planned);
-    let new_comment = target_comment(action_ref, planned);
-    *line = Cow::Owned(uses.replace_in(line, &new_value, new_comment.as_deref()));
+    *line = Cow::Owned(rewrite_uses_line(line, &uses, action_ref, planned));
 
     Ok(AppliedChange {
         workflow_path: target.workflow_path.clone(),
@@ -215,12 +213,18 @@ fn apply_one_line(
     })
 }
 
-fn target_value(raw: &str, planned: &PlannedChange) -> String {
-    let base = raw
-        .rsplit_once('@')
-        .map(|(prefix, _)| prefix)
-        .unwrap_or(raw);
-    format!("{base}@{}", planned.to_ref)
+/// Use the same byte-preserving edit for the picker preview and the verified on-disk line.
+pub(crate) fn rewrite_uses_line(
+    source: &str,
+    uses: &UsesLine,
+    reference: &ActionReference,
+    planned: &PlannedChange,
+) -> String {
+    let raw = reference.raw.as_str();
+    let base = raw.rsplit_once('@').map_or(raw, |(prefix, _)| prefix);
+    let value = format!("{base}@{}", planned.to_ref);
+    let comment = target_comment(reference, planned);
+    uses.replace_in(source, &value, comment.as_deref())
 }
 
 impl fmt::Display for ApplyReport {

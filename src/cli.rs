@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::{OutputMode, PinMode, RelativeDuration, UpdateLevel};
+use crate::config::{OutputMode, PinMode, RelativeDuration, TuiMode, UpdateLevel};
 
 #[derive(Debug, Args, Default)]
 /// Positional workflow files or flat directories supplied to a command.
@@ -117,6 +117,10 @@ pub struct ConfigArgs {
     /// Output mode: "plain" or "json" (update uses TUI unless overridden)
     #[arg(long, global = true, value_name = "MODE")]
     pub mode: Option<OutputMode>,
+
+    /// Interactive update layout: auto (terminal size), compact (inline), or rich (full screen with a focused diff)
+    #[arg(long, global = true, value_name = "LAYOUT")]
+    pub tui: Option<TuiMode>,
 
     /// Write planned updates to workflow files
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]

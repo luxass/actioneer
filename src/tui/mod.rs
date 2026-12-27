@@ -2,17 +2,21 @@
 
 use std::path::{Path, PathBuf};
 use std::{
-    io::{self, Stdout, stdout},
+    io::{self, stdout},
     panic,
 };
 
 use crossterm::{
+    cursor::{Hide, MoveToColumn, Show},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode, size,
+    },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::config::ActioneerConfig;
+use crate::config::{ActioneerConfig, TuiMode};
 use crate::scan::{ApplyReport, ScanError, apply};
 
 use self::app::{App, Exit, ScanPhase};
@@ -20,6 +24,7 @@ use self::event::{Event, EventHandler};
 
 mod app;
 mod event;
+mod inline;
 mod selection;
 mod theme;
 mod ui;
@@ -27,24 +32,40 @@ mod view;
 
 trait TerminalOps {
     fn enable_raw_mode(&mut self) -> io::Result<()>;
-    fn enter_alternate_screen(&mut self) -> io::Result<()>;
-    fn leave_alternate_screen(&mut self) -> io::Result<()>;
+    fn enter_picker(&mut self) -> io::Result<()>;
+    fn leave_picker(&mut self) -> io::Result<()>;
     fn disable_raw_mode(&mut self) -> io::Result<()>;
 }
 
-struct CrosstermTerminalOps;
+#[derive(Clone, Copy)]
+struct CrosstermTerminalOps {
+    compact: bool,
+}
 
 impl TerminalOps for CrosstermTerminalOps {
     fn enable_raw_mode(&mut self) -> io::Result<()> {
         enable_raw_mode()
     }
 
-    fn enter_alternate_screen(&mut self) -> io::Result<()> {
-        execute!(io::stdout(), EnterAlternateScreen)
+    fn enter_picker(&mut self) -> io::Result<()> {
+        if self.compact {
+            execute!(stdout(), Hide)
+        } else {
+            execute!(stdout(), EnterAlternateScreen)
+        }
     }
 
-    fn leave_alternate_screen(&mut self) -> io::Result<()> {
-        execute!(io::stdout(), LeaveAlternateScreen)
+    fn leave_picker(&mut self) -> io::Result<()> {
+        if self.compact {
+            execute!(
+                stdout(),
+                Show,
+                MoveToColumn(0),
+                Clear(ClearType::FromCursorDown)
+            )
+        } else {
+            execute!(stdout(), LeaveAlternateScreen)
+        }
     }
 
     fn disable_raw_mode(&mut self) -> io::Result<()> {
@@ -55,7 +76,7 @@ impl TerminalOps for CrosstermTerminalOps {
 struct TerminalSession<O: TerminalOps> {
     ops: O,
     raw_mode: bool,
-    alternate_screen: bool,
+    picker_active: bool,
 }
 
 impl<O: TerminalOps> TerminalSession<O> {
@@ -63,24 +84,24 @@ impl<O: TerminalOps> TerminalSession<O> {
         let mut session = Self {
             ops,
             raw_mode: false,
-            alternate_screen: false,
+            picker_active: false,
         };
 
         session.ops.enable_raw_mode()?;
         session.raw_mode = true;
-        session.ops.enter_alternate_screen()?;
-        session.alternate_screen = true;
+        session.ops.enter_picker()?;
+        session.picker_active = true;
         Ok(session)
     }
 
     fn restore(&mut self) -> io::Result<()> {
         let mut first_error = None;
 
-        if self.alternate_screen {
-            if let Err(error) = self.ops.leave_alternate_screen() {
+        if self.picker_active {
+            if let Err(error) = self.ops.leave_picker() {
                 first_error = Some(error);
             }
-            self.alternate_screen = false;
+            self.picker_active = false;
         }
 
         if self.raw_mode {
@@ -152,7 +173,7 @@ pub struct TuiOutcome {
 
 /// Enter the update TUI, run until the user quits or applies, then restore the terminal.
 ///
-/// Terminal state (raw mode + alternate screen) is always restored on exit —
+/// Terminal state (raw mode, cursor, and screen) is restored on exit,
 /// including panics. Callers should print [`TuiOutcome::apply_report`] after return.
 /// Relative workflow paths are resolved from the process current directory.
 ///
@@ -167,31 +188,44 @@ pub struct TuiOutcome {
 /// [`TuiError::Io`] if terminal setup, input, drawing, or restoration fails.
 /// A guard attempts cleanup even if setup only partially succeeded.
 pub fn run_app(
-    config: ActioneerConfig,
+    mut config: ActioneerConfig,
     workflow_paths: Vec<PathBuf>,
 ) -> Result<TuiOutcome, TuiError> {
-    install_panic_hook();
-
-    let mut session = TerminalSession::enter(CrosstermTerminalOps)?;
-    let out = stdout();
-    let backend = CrosstermBackend::new(out);
-    let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
-
-    let outcome = event_loop(&mut terminal, config, workflow_paths);
-
+    if config.tui == TuiMode::Auto {
+        let (width, height) = size()?;
+        config.tui = if ui::has_preview_space(width, height) {
+            TuiMode::Rich
+        } else {
+            TuiMode::Compact
+        };
+    }
+    let ops = CrosstermTerminalOps {
+        compact: config.tui == TuiMode::Compact,
+    };
+    install_panic_hook(ops);
+    let mut session = TerminalSession::enter(ops)?;
+    let outcome = if ops.compact {
+        event_loop(config, workflow_paths, inline::draw)
+    } else {
+        let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        event_loop(config, workflow_paths, |app| {
+            terminal.draw(|frame| ui::render(frame, app))?;
+            Ok(())
+        })
+    };
     session.restore()?;
     outcome
 }
 
 fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     config: ActioneerConfig,
     workflow_paths: Vec<PathBuf>,
+    mut draw: impl FnMut(&mut App) -> io::Result<()>,
 ) -> Result<TuiOutcome, TuiError> {
     let mut events = EventHandler::new(config.clone(), workflow_paths);
     let mut app = App::new(config);
     loop {
-        terminal.draw(|frame| ui::render(frame, &mut app))?;
+        draw(&mut app)?;
         match events.next()? {
             Event::Tick => app.on_tick(),
             Event::Resize => {}
@@ -223,21 +257,14 @@ fn finish_update(app: App, exit: Exit) -> Result<TuiOutcome, TuiError> {
 /// Install a panic hook that restores the terminal before printing the panic
 /// message. Without this, a panic leaves the terminal in raw/alternate-screen
 /// mode, which is disorienting for the user.
-fn install_panic_hook() {
+fn install_panic_hook(ops: CrosstermTerminalOps) {
     let original = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        let _ = restore_terminal();
+        let mut terminal = ops;
+        let _ = terminal.leave_picker();
+        let _ = disable_raw_mode();
         original(info);
     }));
-}
-
-fn restore_terminal() -> io::Result<()> {
-    let mut session = TerminalSession {
-        ops: CrosstermTerminalOps,
-        raw_mode: true,
-        alternate_screen: true,
-    };
-    session.restore()
 }
 
 #[cfg(test)]
@@ -259,7 +286,7 @@ mod tests {
             Ok(())
         }
 
-        fn enter_alternate_screen(&mut self) -> io::Result<()> {
+        fn enter_picker(&mut self) -> io::Result<()> {
             self.calls.borrow_mut().push("enter-alternate");
             if self.fail_enter_alternate {
                 Err(io::Error::other("enter failed"))
@@ -268,7 +295,7 @@ mod tests {
             }
         }
 
-        fn leave_alternate_screen(&mut self) -> io::Result<()> {
+        fn leave_picker(&mut self) -> io::Result<()> {
             self.calls.borrow_mut().push("leave-alternate");
             if self.fail_leave_alternate {
                 Err(io::Error::other("leave failed"))

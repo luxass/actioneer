@@ -19,27 +19,38 @@ pub(super) struct ListView {
     pub(super) focus: usize,
     pub(super) viewport_rows: usize,
     scroll_offset: usize,
+    spaced: bool,
+    pub(super) action_width: u16,
+    pub(super) has_pin_hint: bool,
     from_width: u16,
     to_width: u16,
 }
 
 impl ListView {
-    pub(super) fn new(groups: &[WorkflowGroup]) -> Self {
-        let mut view = Self::default();
-        // Measure once so columns stay aligned as the user scrolls or folds groups.
-        let cells = |label: &str| Span::raw(label).width().clamp(7, 26) as u16;
+    pub(super) fn new(groups: &[WorkflowGroup], spaced: bool) -> Self {
+        let mut view = Self {
+            spaced,
+            ..Self::default()
+        };
+        // Bound the action column so one reusable workflow cannot push every version
+        // to the right edge. Measure the whole list once, including collapsed items.
         for entry in groups.iter().flat_map(|group| &group.items) {
-            view.from_width = view.from_width.max(cells(&entry.from_label));
-            view.to_width = view.to_width.max(cells(&entry.to_label));
+            let cells = |s: &str, max| Span::raw(s).width().min(max) as u16;
+            view.action_width = view.action_width.max(cells(&entry.action, 35));
+            view.from_width = view.from_width.max(cells(&entry.from_label, 16));
+            view.to_width = view.to_width.max(cells(&entry.to_label, 16));
+            view.has_pin_hint |= !entry.pin_hint.is_empty();
         }
         view.rebuild(groups);
+        // Start on an update so Space works without navigating off a heading first.
+        view.focus_row(1);
         view
     }
 
-    /// Reserve 16 cells for the action when possible and at least 7 per pin.
-    /// A short label gives its unused space to the other pin, then to the action.
+    /// Keep room for both versions in narrow panes. A short label lends its space
+    /// to the other pin before the action name gets the remaining cells.
     pub(super) fn pin_widths(&self, available: u16) -> (u16, u16) {
-        let budget = available.saturating_sub(16).max(14);
+        let budget = available.saturating_sub(14).max(12);
         let from = self.from_width.min(budget / 2);
         let to = self.to_width.min(budget - from);
         (self.from_width.min(budget - to), to)
@@ -49,7 +60,7 @@ impl ListView {
     pub(super) fn rebuild(&mut self, groups: &[WorkflowGroup]) {
         self.rows.clear();
         for (group, workflow) in groups.iter().enumerate() {
-            if group > 0 {
+            if self.spaced && group > 0 {
                 self.rows.push(DisplayRow::Spacer);
             }
             self.rows.push(DisplayRow::GroupHeader(group));
@@ -124,6 +135,8 @@ mod tests {
                         action: "actions/checkout".into(),
                         from_label: "v4".into(),
                         to_label: "v4.2.0".into(),
+                        pin_hint: "",
+                        preview: None,
                         selected: false,
                     },
                     SelectableItem {
@@ -131,6 +144,8 @@ mod tests {
                         action: "actions/setup-go".into(),
                         from_label: "v5".into(),
                         to_label: "v5.2.0".into(),
+                        pin_hint: "",
+                        preview: None,
                         selected: false,
                     },
                 ],
@@ -143,6 +158,8 @@ mod tests {
                     action: "azure/setup-helm".into(),
                     from_label: "v4".into(),
                     to_label: "v4.2.0".into(),
+                    pin_hint: "",
+                    preview: None,
                     selected: false,
                 }],
             },
@@ -151,7 +168,7 @@ mod tests {
 
     #[test]
     fn rebuild_inserts_spacer_and_hides_collapsed_actions() {
-        let view = ListView::new(&sample_groups());
+        let view = ListView::new(&sample_groups(), true);
         assert_eq!(
             view.rows,
             vec![
@@ -166,7 +183,7 @@ mod tests {
 
     #[test]
     fn focus_skips_spacers_in_both_directions() {
-        let mut view = ListView::new(&sample_groups());
+        let mut view = ListView::new(&sample_groups(), true);
         view.set_viewport_rows(2);
         view.focus_row(3);
         assert_eq!(view.focused_row(), Some(DisplayRow::GroupHeader(1)));

@@ -65,6 +65,13 @@ fn redirected_interactive_update_explains_how_to_print_a_plan() {
 }
 
 #[test]
+fn tui_layout_does_not_override_json_mode() {
+    let output = run_actioneer(&["update", "--mode", "json", "--tui", "rich"]);
+    let (stdout, _) = assert_success(&output);
+    assert_eq!(stdout.trim(), "[]");
+}
+
+#[test]
 fn update_plain_mode_remains_non_interactive() {
     let output = run_actioneer(&["update", "--mode", "plain"]);
     let (stdout, _) = assert_success(&output);

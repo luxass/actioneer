@@ -24,6 +24,37 @@ priv fn tui_fleet(size: u64) -> Scan {
     scan
 }
 
+test "focus respects light and dark terminal defaults and keeps workflow names bold" {
+    let app = tui_ready(tui_sample_report())
+    let grid = terminal.new_grid(100, 24)
+    assert tui_test_keys(mut app, "j").is_none()
+    tui_draw(mut grid, mut app)
+    let body = tui_body(grid).get()?
+    let header = terminal.cell_style(grid, body.x + 3, body.y + 1)
+    let action = terminal.cell_style(grid, body.x + 5, body.y + 2)
+    assert header.attr == terminal.ATTR_BOLD
+    assert action == terminal.style_full(.Default, .Default, terminal.ATTR_BOLD)
+    for x in body.x..body.x + body.width {
+        assert terminal.cell_style(grid, x, body.y + 2).bg == .Default
+    }
+}
+
+test "wide tables keep version changes near actions and show details only for the focused update" {
+    let app = tui_ready(tui_sample_report())
+    let header = tui_screen(mut app, 160, 30)
+    assert header.contains("▾ ci.yml (1)") && !header.contains("Pin:")
+    assert tui_test_keys(mut app, "j ").is_none()
+    let wide = tui_screen(mut app, 160, 30)
+    assert wide.contains("actions/checkout  v4     ") && wide.contains("→ v4.2.0")
+    assert wide.contains(".github/workflows/ci.yml:10")
+    assert wide.contains("Pin: tag") && wide.contains("Reason: minor update")
+    let small = tui_screen(mut app, 32, 7)
+    assert small.contains("›[✓]") && small.contains("ci.yml:10") && !small.contains("Pin:")
+    assert tui_test_keys(mut app, "k ").is_none()
+    let folded = tui_screen(mut app, 160, 30)
+    assert !folded.contains("Reason:") && folded.contains("1/1 selected")
+}
+
 test "the selector distinguishes action manifests with the same filename" {
     let scan = tui_fleet(2)
     scan.rows[0].path = ".github/actions/build/action.yml"

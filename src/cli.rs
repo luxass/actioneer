@@ -76,7 +76,7 @@ pub struct ConfigArgs {
     #[arg(long, global = true, value_name = "MODE")]
     pub pin: Option<PinMode>,
 
-    /// Update level: "major", "minor", or "patch"
+    /// Update level: major, minor (default), patch, or compatible (stricter before 1.0)
     #[arg(long, global = true, value_name = "LEVEL")]
     pub update: Option<UpdateLevel>,
 

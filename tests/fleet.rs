@@ -260,6 +260,66 @@ fn individual_tag_refs_win_over_a_stale_tag_index_in_either_workflow_order() {
 }
 
 #[test]
+fn compatible_limits_pre_one_updates_without_changing_the_default() {
+    let source = "jobs:
+  build:
+    steps:
+      - uses: org/tools@v0.5.7
+      - uses: org/tools@v0.5
+      - uses: org/tools@v0.0.1
+      - uses: org/tools@v0
+      - uses: org/tools@v0.0
+";
+    let root = workspace(1, source);
+    let current = "/repos/org/tools/git/ref/tags/v0.5.7";
+    let tags = tag_list(&[
+        ("v0", OLD_SHA),
+        ("v0.0", OLD_SHA),
+        ("v0.0.1", OLD_SHA),
+        ("v0.0.2", NEW_SHA),
+        ("v0.5", OLD_SHA),
+        ("v0.5.7", OLD_SHA),
+        ("v0.5.9", NEW_SHA),
+        ("v0.6.0", "cccccccccccccccccccccccccccccccccccccccc"),
+    ]);
+    let server = MockGitHub::serve(&[
+        (current, 200, OLD),
+        (RELEASES, 200, "[]"),
+        (TAGS, 200, &tags),
+    ]);
+    let config = ActioneerConfig::default();
+    scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    server.assert_requests(&[current, RELEASES, TAGS]);
+
+    assert_eq!(cli(&root, &["update"], 0)[0]["to"]["version"], "v0.6.0");
+    let plan = cli(
+        &root,
+        &["update", "--update", "compatible", "--pin", "auto"],
+        0,
+    );
+    assert_eq!(plan.as_array().unwrap().len(), 1);
+    assert_eq!(plan[0]["to"]["pin"], "v0.5.9");
+    assert_eq!(plan[0]["reason"]["level"], "patch");
+
+    fs::write(
+        root.path().join(".github/actioneer.toml"),
+        "update = \"compatible\"\n",
+    )
+    .unwrap();
+    let audit = cli(&root, &["audit", "--pin", "auto"], 1);
+    assert_eq!(audit["stats"]["config_blocked"], 3);
+    let applied = cli(&root, &["update", "--apply"], 0);
+    assert_eq!(applied["applied"].as_array().unwrap().len(), 4);
+    let written = fs::read_to_string(root.path().join(".github/workflows/ci-000.yml")).unwrap();
+    assert_eq!(written.matches(&format!("@{NEW_SHA} # v0.5.9")).count(), 3);
+    assert!(written.contains("org/tools@v0.0\n"));
+    assert!(written.contains(&format!("@{OLD_SHA} # v0.0.1")));
+    assert_eq!(cli(&root, &["update"], 0), serde_json::json!([]));
+    let override_plan = cli(&root, &["update", "--update", "minor"], 0);
+    assert_eq!(override_plan[0]["to"]["version"], "v0.6.0");
+}
+
+#[test]
 fn auto_falls_back_to_the_exact_version_when_the_alias_is_too_young() {
     let source = "jobs:\n  build:\n    steps:\n      - uses: org/tools@v4.1\n";
     let root = workspace(1, source);

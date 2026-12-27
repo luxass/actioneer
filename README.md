@@ -55,7 +55,7 @@ See [Keyboard controls](docs/tui.md#interactive-selection) for navigation and re
 Global options can appear before or after a subcommand:
 
 - `--pin sha|tag|auto` chooses commit pins, tag pins, or the style of each existing reference.
-- `--update major|minor|patch` controls the allowed semver bump.
+- `--update major|minor|patch|compatible` controls which versions Actioneer can select.
 - `--skip-branches` prevents branch-pinned references from being processed.
 - `--min-release-age 7d` rejects releases newer than the given duration.
 - `--offline` allows cache reads but performs no network requests.
@@ -64,6 +64,18 @@ Global options can appear before or after a subcommand:
 - `--apply` writes planned updates; `--dry-run` previews those writes.
 
 `--offline` and `--no-cache` are mutually exclusive. To override a Boolean option, use `=false`, for example `--skip-branches=false`.
+
+## Choosing an update level
+
+The default, `--update minor`, allows changes within the same major version, including `v0.5.7` to `v0.6.0`.
+Use `--update patch` to keep the major and minor versions fixed. Use `--update major` to allow a new major version.
+
+For stricter limits before version 1.0, use `--update compatible` or set `update = "compatible"` in `.github/actioneer.toml`.
+This follows the semver caret rule. For example:
+
+- `v0.0.3` stays at that version.
+- `v0.5.7` can move to `v0.5.9` but not to `v0.6.0`.
+- `v1.2.3` can move to `v1.5.0` but not to `v2.0.0`.
 
 ## Choosing a pin style
 

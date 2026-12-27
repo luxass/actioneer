@@ -1,12 +1,13 @@
 namespace actioneer
 
-priv const TUI_ACCENT: terminal.Color = terminal.rgb(110, 185, 215)
-priv const TUI_MUTED: terminal.Color = terminal.rgb(115, 120, 132)
-priv const TUI_INFO: terminal.Color = terminal.rgb(205, 210, 218)
-priv const TUI_WARN: terminal.Color = terminal.rgb(220, 175, 105)
-priv const TUI_WORKFLOW: terminal.Color = terminal.rgb(120, 195, 205)
-priv const TUI_FROM: terminal.Color = terminal.rgb(130, 135, 148)
-priv const TUI_TO: terminal.Color = terminal.rgb(125, 195, 145)
+// Let the terminal palette supply contrast on both light and dark backgrounds.
+priv const TUI_ACCENT: terminal.Color = terminal.ansi(terminal.ANSI_BLUE)
+priv const TUI_MUTED: terminal.Color = terminal.ansi(terminal.ANSI_BRIGHT_BLACK)
+priv const TUI_INFO: terminal.Color = .Default
+priv const TUI_WARN: terminal.Color = terminal.ansi(terminal.ANSI_YELLOW)
+priv const TUI_WORKFLOW: terminal.Color = terminal.ansi(terminal.ANSI_CYAN)
+priv const TUI_FROM: terminal.Color = .Default
+priv const TUI_TO: terminal.Color = terminal.ansi(terminal.ANSI_GREEN)
 
 @derive(Copy)
 priv struct TuiBody {
@@ -34,7 +35,7 @@ priv fn tui_bold(color: terminal.Color) -> terminal.Style {
 priv fn tui_header(mut grid: terminal.Grid, inset: u64, list: TuiList, total: u64) {
     let width = grid.cols - 2 * inset
     let muted = terminal.style_fg(TUI_MUTED)
-    let _ = terminal.put_str(mut grid, inset, inset, "actioneer", tui_bold(terminal.rgb(175, 155, 225)))
+    let _ = terminal.put_str(mut grid, inset, inset, "actioneer", tui_bold(terminal.ansi(terminal.ANSI_MAGENTA)))
     if width >= 44 {
         let _ = terminal.put_str(mut grid, inset + 9, inset, " / ", muted)
         let _ = terminal.put_str(mut grid, inset + 12, inset, "update", tui_bold(TUI_ACCENT))
@@ -48,7 +49,7 @@ priv fn tui_header(mut grid: terminal.Grid, inset: u64, list: TuiList, total: u6
 }
 
 priv fn tui_hint(mut grid: terminal.Grid, x: u64, y: u64, key: str, action: str) -> u64 {
-    let next = terminal.put_str(mut grid, x, y, key, tui_bold(terminal.rgb(155, 195, 245)))
+    let next = terminal.put_str(mut grid, x, y, key, tui_bold(TUI_ACCENT))
     terminal.put_str(mut grid, next, y, action, terminal.style_fg(TUI_MUTED))
 }
 
@@ -112,7 +113,7 @@ priv fn tui_status(mut grid: terminal.Grid, mut body: TuiBody, scan: Scan, level
 }
 
 priv fn tui_scan_error(mut grid: terminal.Grid, body: TuiBody, message: str) {
-    let error = terminal.style_fg(terminal.rgb(225, 125, 125))
+    let error = terminal.style_fg(terminal.ansi(terminal.ANSI_RED))
     let start = terminal.put_str(mut grid, body.x, body.y, "Scan failed: ", error)
     let text = terminal.sanitize_visible(message)
     let at: u64 = 0
@@ -144,11 +145,11 @@ priv fn tui_draw(mut grid: terminal.Grid, mut app: TuiApp) {
     }
     let inset: u64 = if body.x > 0 { 1 } else { 0 }
     if inset == 1 {
-        let border = terminal.style_fg(terminal.rgb(65, 70, 82))
+        let border = terminal.style_fg(TUI_MUTED)
         terminal.draw_box(mut grid, terminal.rect(0, 0, w, 3), .Rounded, border)
         terminal.draw_box(mut grid, terminal.rect(2, 3, w - 4, h - 6), .Rounded, border)
         terminal.draw_box(mut grid, terminal.rect(0, h - 3, w, 3), .Rounded, border)
-        let _ = terminal.put_str(mut grid, 3, 3, " planned changes ", tui_bold(terminal.rgb(235, 238, 242)))
+        let _ = terminal.put_str(mut grid, 3, 3, " planned changes ", tui_bold(.Default))
     }
     let total: u64 = 0
     match app.phase {

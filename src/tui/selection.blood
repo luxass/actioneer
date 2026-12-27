@@ -17,6 +17,7 @@ priv struct TuiList {
     priv scroll: u64 = 0
     priv viewport: u64 = 0
     priv prompt: bool = false
+    priv action_width: u64 = 11
     priv from_width: u64 = 7
     priv to_width: u64 = 7
 }
@@ -62,8 +63,9 @@ priv fn tui_rebuild(mut list: TuiList, rows: Vec<Row>) {
 
 priv fn tui_list(rows: Vec<Row>) -> TuiList {
     let list = TuiList {}
-    // Measure both columns once, including rows that may later be folded.
+    // Measure all columns once, including rows that may later be folded.
     for row in rows {
+        list.action_width = std.num.max(list.action_width, std.text.str_width(tui_action_name(row)))
         let from = std.text.str_width(terminal.sanitize_visible(row.from_label))
         let to = std.text.str_width(terminal.sanitize_visible(row.to_label))
         list.from_width = std.num.clamp(from, list.from_width, 26)

@@ -11,28 +11,15 @@ or a resize. It shows separate counts for blocked updates, updates outside the
 configured version range and unresolved references. These counts can overlap.
 If the scan fails, the screen shows the error. Dismiss it to exit with status 1.
 
-## Colour palette
+## Focus and selection
 
-Semantic roles in `src/tui/view.blood` — tuned for dark terminals, inspired by modern CLIs (cargo, gh):
-
-| Role | Use |
-|------|-----|
-| Brand (violet) | `actioneer` header |
-| Accent (sky) | subcommand name, info icons, spinner |
-| Workflow (cyan) | workflow file column |
-| Action (amber) | action reference column |
-| From (muted gray) | current pin |
-| To (green) | target pin |
-| Key (soft blue) | footer bindings |
-| Success / warn / error | status lines and checkmarks |
-
-Selected table rows get a subtle blue-gray background band.
-
-Post-TUI apply output uses the same semantics via `src/cli/summary.blood` when stdout is a TTY.
+The selector uses the terminal's own colours. A bold `›` marks the focused row.
+The focused action name is bold. A green checkmark marks a selected update,
+even when the cursor moves to another row.
 
 ## Interactive selection
 
-Each workflow or action manifest has a header (`▾` expanded, `▸` collapsed with an item count).
+Each workflow or action manifest has a bold header with an update count (`▾` expanded, `▸` collapsed).
 Standard workflows show the filename. Action manifests show their directory so different `action.yml` files remain distinguishable.
 With `--pin auto`, the target column shows a version for a tag and a version plus a short commit ID for a SHA.
 The cursor skips blank lines between groups and stops at either end of the list.
@@ -63,7 +50,7 @@ Below the minimum size, the TUI accepts only quit keys. Resizing keeps the same 
 
 The `From` and `To` columns show the current and target pins. If a version and commit ID do not fit together, the version takes priority.
 Long names keep both ends so you can distinguish action paths and workflow filenames.
-When space permits, the column headings show the workflow file and source line for the focused update.
+When space permits, an arrow separates the pins. The panel below the list shows the focused update’s file, line, current pin type and reason for the change. On smaller screens, the file and line appear in the column heading instead.
 
 ## Terminal safety
 

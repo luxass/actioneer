@@ -79,20 +79,25 @@ fn apply_tags(root: &Path, report: &ScanReport, dry_run: bool) -> ApplyReport {
 }
 
 #[test]
-fn apply_tag_bump_rewrites_uses_line() {
+fn apply_tag_bump_leaves_an_external_hard_link_unchanged() {
     let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    let external = dir.path().join("original.yml");
     let workflow_path = Path::new(".github/workflows/ci.yml");
-    let file = dir.path().join(workflow_path);
+    let file = root.join(workflow_path);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&file, WORKFLOW).unwrap();
+    fs::write(&external, WORKFLOW).unwrap();
+    fs::hard_link(&external, &file).unwrap();
 
     let report = workflow_report(workflow_path, WORKFLOW, tag_bump());
-    let result = apply_tags(dir.path(), &report, false);
+    let result = apply_tags(&root, &report, false);
     assert_eq!(result.applied.len(), 1);
     assert!(result.failures.is_empty());
-
-    let updated = fs::read_to_string(&file).unwrap();
-    assert!(updated.contains("uses: actions/checkout@v4.2.0"));
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        WORKFLOW.replace("v4.1.0", "v4.2.0")
+    );
+    assert_eq!(fs::read_to_string(external).unwrap(), WORKFLOW);
 }
 
 #[test]
@@ -186,21 +191,50 @@ fn apply_rejects_stale_lines_and_comments_but_writes_valid_targets() {
 }
 
 #[test]
-fn apply_refuses_identical_text_that_is_no_longer_a_workflow_reference() {
+fn apply_rejects_missing_changed_or_repurposed_uses_lines_without_writing() {
     let dir = TempDir::new().unwrap();
     let path = Path::new("ci.yml");
     let file = dir.path().join(path);
-    let scanned = "jobs:\n  build:\n    steps:\n      -   name: Checkout\n          uses: actions/checkout@v4.1.0\n";
-    let report = workflow_report(path, scanned, tag_bump());
+    let truncated = "jobs:\n  build:\n    steps:\n      -   name: Checkout\n";
+    let scanned = format!("{truncated}          uses: actions/checkout@v4.1.0\n");
+    let report = workflow_report(path, &scanned, tag_bump());
     let script = scanned.replace("-   name: Checkout", "- run: |");
     assert!(parse_workflow(&script).unwrap().references.is_empty());
-    for changed in [script, scanned.replace("build:", "publish:")] {
+    for changed in [
+        script,
+        scanned.replace("build:", "publish:"),
+        truncated.to_owned(),
+        String::new(),
+        // Same file size, but the old end of the ref falls inside β.
+        scanned.replace("v4.1.0\n", "v4.1.β"),
+    ] {
         fs::write(&file, &changed).unwrap();
         let result = apply_tags(dir.path(), &report, false);
-        assert_eq!(result.failures.len(), 1);
-        assert!(result.applied.is_empty());
+        assert_eq!(result.failures.len(), 1, "{changed:?}");
+        assert!(result.applied.is_empty(), "{changed:?}");
         assert_eq!(fs::read_to_string(&file).unwrap(), changed);
     }
+}
+
+#[test]
+fn apply_updates_a_late_step_and_preserves_text_appended_after_scan() {
+    let dir = TempDir::new().unwrap();
+    let path = Path::new("ci.yml");
+    let file = dir.path().join(path);
+    let steps = "      - run: echo preparing\n".repeat(200);
+    let scanned = format!("jobs:\n  build:\n    steps:\n{steps}      - uses: org/tools@v4.1.0\n");
+    let report = workflow_report(path, &scanned, tag_bump());
+    let appended = "      - run: echo org/tools@v4.1.0\n";
+    fs::write(&file, format!("{scanned}{appended}")).unwrap();
+
+    let result = apply_tags(dir.path(), &report, false);
+    assert!(result.failures.is_empty());
+    assert_eq!(result.applied.len(), 1);
+    assert_eq!(result.applied[0].line, 204);
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        scanned.replace("v4.1.0", "v4.2.0") + appended
+    );
 }
 
 #[test]

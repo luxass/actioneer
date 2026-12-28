@@ -850,3 +850,52 @@ fn bulk_apply_refuses_incomplete_scan_while_preview_keeps_known_plans() {
         yaml
     );
 }
+
+#[test]
+fn tag_mode_converts_a_sha_pin_and_preserves_the_note() {
+    let workflow = |pin: &str, version: &str| {
+        format!(
+            "jobs:\n  build:\n    steps:\n      - uses:\t'org/tools@{pin}'\t#  {version}\twas v4.1.0  \n"
+        )
+    };
+    let root = workspace(1, &workflow(OLD_SHA, "v4.1.0"));
+    let server = MockGitHub::serve(&[
+        (CURRENT, 200, OLD),
+        (TARGET, 200, NEW),
+        (RELEASES, 200, LIST),
+    ]);
+    let config = ActioneerConfig::default();
+    scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+
+    cli(&root, &["update", "--pin", "tag", "--apply"], 0);
+    assert_eq!(
+        fs::read_to_string(root.path().join(".github/workflows/ci-000.yml")).unwrap(),
+        workflow("v4.2.0", "v4.2.0")
+    );
+}
+
+#[test]
+fn shared_sha_follows_each_version_comment_on_its_own_major_line() {
+    let workflow = |sha3: &str, v3: &str, sha4: &str, v4: &str| {
+        format!(
+            "jobs:\n  build:\n    steps:\n      - uses: org/tools@{sha3} # {v3}\n      - uses:  org/tools@{sha4}  #\t{v4}\n"
+        )
+    };
+    let root = workspace(1, &workflow(OLD_SHA, "v3", OLD_SHA, "v4"));
+    let v3_sha = "3".repeat(40);
+    let tags = tag_list(&[
+        ("v3.5.0", OLD_SHA),
+        ("v3.6.0", &v3_sha),
+        ("v4.1.0", OLD_SHA),
+        ("v4.2.0", NEW_SHA),
+    ]);
+    let server = MockGitHub::serve(&[(RELEASES, 200, "[]"), (TAGS, 200, &tags)]);
+    let config = ActioneerConfig::default();
+    scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+
+    cli(&root, &["update", "--apply"], 0);
+    assert_eq!(
+        fs::read_to_string(root.path().join(".github/workflows/ci-000.yml")).unwrap(),
+        workflow(&v3_sha, "v3.6.0", NEW_SHA, "v4.2.0")
+    );
+}

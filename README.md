@@ -121,6 +121,7 @@ Repeat either flag before or after `audit` or `update`. If you supply includes, 
 An include also leaves local actions and Docker images out of the report, because they cannot match a pattern.
 Exclusions always win. Actioneer skips lookups for filtered references, so their lookup failures cannot block `--apply`.
 Plain output and the audit JSON report how many references the filters skipped. A misspelled pattern shows up there as an unexpected count.
+When Actioneer scans the whole repository, each include pattern must match at least one reference. If one does not, the scan stops with an error.
 
 To set defaults, add nonempty lists to `.github/actioneer.toml`:
 

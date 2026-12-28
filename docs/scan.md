@@ -155,7 +155,7 @@ If the command omits a flag, keep that list from the file.
 Match `owner/repo` against the repository and all its subpaths. Match `owner/repo/subpath` only against references with that subpath.
 For example, `org/ci/.github/workflows/*.yml` selects remote workflow files, not local `PATH` arguments.
 Owner and repository names ignore ASCII case. Subpaths are case sensitive. `*` matches zero or more characters within the owner, repository, or entire subpath.
-The match covers the full name without `@ref`.
+The match covers the full name without `@ref`. Compare subpaths by component, so `save/` and `./save` match the pattern `save`.
 
 Omit unused lists. Reject empty arrays, missing owners or repositories, and empty, `.` or `..` path components before scanning.
 Each component accepts ASCII letters, digits, `-`, `_`, `.`, and `*`. An owner cannot start with `.`.
@@ -165,6 +165,8 @@ With no includes, start with all references. Otherwise, keep only references tha
 Then remove any reference that matches an exclusion. Local calls and Docker images never match a selector.
 
 Count all scanned files, but build report rows only for selected references. Filter before grouping repositories or resolving pins.
+A scan without `PATH` arguments returns `ScanError::UnmatchedInclude` if an include pattern matches no reference in the repository.
+Make this comparison before applying exclusions. A scan of explicit paths skips it, because a pattern can apply to other files.
 `ScanStats::filtered` counts the references left out. Plain audit and update output print it as `Filters skipped N reference(s).`
 Skipped references cause no lookups, findings, or edits. Audit, plans, the TUI, and bulk apply use the same filtered report.
 

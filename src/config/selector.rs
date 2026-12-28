@@ -1,5 +1,6 @@
 //! Patterns for remote action and reusable workflow references.
 
+use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, de::Error};
@@ -47,6 +48,39 @@ impl FromStr for ActionSelector {
     }
 }
 
+impl fmt::Display for ActionSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.owner, self.repo)?;
+        match &self.subpath {
+            Some(path) => write!(f, "/{path}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl ActionSelector {
+    /// Local calls and Docker images have no repository, so they never match.
+    pub(crate) fn matches(&self, reference: &ActionReference) -> bool {
+        let (Some(owner), Some(repo)) = (&reference.owner, &reference.repo) else {
+            return false;
+        };
+        wildcard_matches(&self.owner, &owner.to_ascii_lowercase())
+            && wildcard_matches(&self.repo, &repo.to_ascii_lowercase())
+            && match (&self.subpath, &reference.subpath) {
+                (None, _) => true,
+                (Some(pattern), Some(path)) => {
+                    // Compare path components, so `save/` and `./save` match the pattern `save`.
+                    let parts: Vec<_> = path
+                        .split('/')
+                        .filter(|part| !matches!(*part, "" | "."))
+                        .collect();
+                    wildcard_matches(pattern, &parts.join("/"))
+                }
+                (Some(_), None) => false,
+            }
+    }
+}
+
 pub(super) fn deserialize_selectors<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ActionSelector>, D::Error> {
@@ -64,24 +98,7 @@ pub(super) fn deserialize_selectors<'de, D: Deserializer<'de>>(
 
 impl ActioneerConfig {
     pub(crate) fn selects_reference(&self, reference: &ActionReference) -> bool {
-        if self.include.is_empty() && self.exclude.is_empty() {
-            return true;
-        }
-        let (Some(owner), Some(repo)) = (&reference.owner, &reference.repo) else {
-            // Local calls and Docker images cannot match a remote selector.
-            return self.include.is_empty();
-        };
-        let owner = owner.to_ascii_lowercase();
-        let repo = repo.to_ascii_lowercase();
-        let matches = |selector: &ActionSelector| {
-            wildcard_matches(&selector.owner, &owner)
-                && wildcard_matches(&selector.repo, &repo)
-                && match (&selector.subpath, &reference.subpath) {
-                    (None, _) => true,
-                    (Some(pattern), Some(path)) => wildcard_matches(pattern, path),
-                    (Some(_), None) => false,
-                }
-        };
+        let matches = |selector: &ActionSelector| selector.matches(reference);
         (self.include.is_empty() || self.include.iter().any(matches))
             && !self.exclude.iter().any(matches)
     }

@@ -20,6 +20,7 @@ fn selected(config: &str, args: &[&str]) -> Vec<String> {
       - uses: actions/cache/save@main
       - uses: actions/checkout@main
       - uses: other/cache/save@main
+      - uses: other/cache/./extra/@main
       - uses: docker://alpine:3
 ",
     )
@@ -46,8 +47,14 @@ fn repository_exclusions_cover_subpaths_and_leave_unmatched_inventory() {
         [
             "actions/checkout@main",
             "other/cache/save@main",
+            "other/cache/./extra/@main",
             "docker://alpine:3"
         ]
+    );
+    // A pattern names path components, however the workflow spells the path.
+    assert_eq!(
+        selected("", &["--include", "other/cache/extra"]),
+        ["other/cache/./extra/@main"]
     );
     assert!(selected("", &["--include", "org/ci/.github/workflows/publish.yml"]).is_empty());
     // A wildcard pattern still has to match the whole name.
@@ -58,6 +65,36 @@ fn repository_exclusions_cover_subpaths_and_leave_unmatched_inventory() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn a_repository_scan_rejects_an_include_that_matches_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let workflows = root.path().join(".github/workflows");
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(
+        workflows.join("ci.yml"),
+        "jobs:\n  test:\n    steps:\n      - uses: actions/checkout@main\n",
+    )
+    .unwrap();
+    let audit = |pattern| {
+        Command::new(env!("CARGO_BIN_EXE_actioneer"))
+            .current_dir(root.path())
+            .env("ACTIONEER_CACHE", root.path().join("cache"))
+            .args(["audit", "--offline", "--skip-branches", "--mode", "plain"])
+            .args(["--include", "actions/*", "--include", pattern])
+            .output()
+            .unwrap()
+    };
+    let output = audit("actions/chekout");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("include pattern matches no reference: actions/chekout"),
+        "{error}"
+    );
+    assert!(!audit("Actions/Checkout").stdout.is_empty());
 }
 
 #[test]

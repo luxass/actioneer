@@ -148,7 +148,7 @@ fn check_update_blocked_by_config(
         VersionPin::Floating(line)
             if config.pin == PinMode::Auto && reference.pin_kind == PinKind::Tag =>
         {
-            releases.next_line(*line, level).map(|(tag, _)| tag)
+            releases.next_line(*line, level).map(|(upgrade, _)| upgrade)
         }
         _ => None,
     };
@@ -157,7 +157,7 @@ fn check_update_blocked_by_config(
     {
         issues.push(AuditIssue::UpdateBlockedByConfig {
             current_version: current.to_owned(),
-            available_version: latest.to_owned(),
+            available_version: latest.tag.to_owned(),
             update_level: config.update.to_string(),
         });
     }

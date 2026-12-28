@@ -168,6 +168,63 @@ fn mixed_styles_preserve_notes_and_spacing_through_a_second_scan() {
 }
 
 #[test]
+fn json_reports_the_actual_bump_instead_of_the_allowed_maximum() {
+    let source = format!(
+        "jobs:
+  build:
+    steps:
+      - uses: org/tools@v4.1.0
+      - uses: org/tools@v4.2.0
+      - uses: org/tools@v3.0.0
+      - uses: org/tools@{OLD_SHA} # v4.1.0 keep note
+      - uses: org/tools@v4.1
+      - uses: org/tools@v4
+"
+    );
+    let root = workspace(1, &source);
+    let tags = tag_list(&[
+        ("v3.0.0", OLD_SHA),
+        ("v4.1.0", OLD_SHA),
+        ("v4.1", OLD_SHA),
+        ("v4.2.0", "cccccccccccccccccccccccccccccccccccccccc"),
+        ("v4", "cccccccccccccccccccccccccccccccccccccccc"),
+        ("v4.2.1", NEW_SHA),
+        ("v4.2", NEW_SHA),
+    ]);
+    let server = MockGitHub::serve(&[
+        (CURRENT, 200, OLD),
+        (RELEASES, 200, "[]"),
+        (TAGS, 200, &tags),
+    ]);
+    let config = ActioneerConfig::default();
+    scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    server.assert_requests(&[CURRENT, RELEASES, TAGS]);
+
+    let plan = cli(&root, &["update", "--pin", "auto", "--update", "major"], 0);
+    assert_eq!(plan.as_array().unwrap().len(), 5);
+    for (row, expected) in plan
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["minor", "patch", "major", "minor", "minor"])
+    {
+        assert_eq!(
+            row["reason"],
+            serde_json::json!({"kind": "semver-bump", "level": expected}),
+            "{row}"
+        );
+    }
+    assert_eq!(plan[3]["to"]["pin"], NEW_SHA);
+    assert_eq!(plan[4]["to"]["pin"], "v4.2");
+
+    // Expanding v4 starts at the release its current commit identifies (v4.2.0).
+    let pinned = cli(&root, &["update", "--update", "major"], 0);
+    assert_eq!(pinned[5]["from"]["version"], "v4");
+    assert_eq!(pinned[5]["to"]["version"], "v4.2.1");
+    assert_eq!(pinned[5]["reason"]["level"], "patch");
+}
+
+#[test]
 fn individual_tag_refs_win_over_a_stale_tag_index_in_either_workflow_order() {
     let root = workspace(1, "");
     let major = "/repos/org/tools/git/ref/tags/v4";

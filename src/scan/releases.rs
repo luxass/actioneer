@@ -22,6 +22,32 @@ struct StableRelease {
     version: Version,
 }
 
+/// The selected release and the largest component that actually changed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Upgrade<'a> {
+    pub(super) tag: &'a str,
+    pub(super) level: UpdateLevel,
+}
+
+impl StableRelease {
+    fn upgrade_from(&self, current: VersionLine) -> Upgrade<'_> {
+        let level = if self.version.major != current.major {
+            UpdateLevel::Major
+        } else if current
+            .minor
+            .is_some_and(|minor| self.version.minor != minor)
+        {
+            UpdateLevel::Minor
+        } else {
+            UpdateLevel::Patch
+        };
+        Upgrade {
+            tag: &self.tag,
+            level,
+        }
+    }
+}
+
 impl ReleaseCatalog {
     pub(super) fn new(releases: Vec<Release>, min_age: Option<RelativeDuration>) -> Self {
         let now = OffsetDateTime::now_utc();
@@ -87,7 +113,7 @@ impl ReleaseCatalog {
         &self,
         line: VersionLine,
         level: UpdateLevel,
-    ) -> Option<(&str, String)> {
+    ) -> Option<(Upgrade<'_>, String)> {
         let target = self.eligible().find(|r| {
             let version = &r.version;
             if version.major != line.major {
@@ -99,10 +125,10 @@ impl ReleaseCatalog {
         if line.minor.is_some() {
             alias.push_str(&format!(".{}", target.version.minor));
         }
-        Some((&target.tag, alias))
+        Some((target.upgrade_from(line), alias))
     }
 
-    pub(super) fn newer(&self, current: &Version, level: UpdateLevel) -> Option<&str> {
+    pub(super) fn newer(&self, current: &Version, level: UpdateLevel) -> Option<Upgrade<'_>> {
         self.eligible()
             .take_while(|r| r.version.cmp_precedence(current).is_gt())
             .find(|r| match level {
@@ -112,7 +138,12 @@ impl ReleaseCatalog {
                 UpdateLevel::Minor => r.version.major == current.major,
                 UpdateLevel::Major => true,
             })
-            .map(|r| r.tag.as_str())
+            .map(|r| {
+                r.upgrade_from(VersionLine {
+                    major: current.major,
+                    minor: Some(current.minor),
+                })
+            })
     }
 
     /// A floating alias can have its own publication date or prerelease flag.
@@ -174,7 +205,13 @@ mod tests {
             (UpdateLevel::Minor, "v4.2.1"),
             (UpdateLevel::Major, "v5.0.0"),
         ] {
-            assert_eq!(catalog.newer(&Version::new(4, 1, 0), level), Some(expected));
+            assert_eq!(
+                catalog.newer(&Version::new(4, 1, 0), level),
+                Some(Upgrade {
+                    tag: expected,
+                    level
+                })
+            );
         }
     }
 

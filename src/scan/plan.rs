@@ -7,7 +7,7 @@ use crate::engine::PinKind;
 
 use super::audit::blocks_update;
 use super::pin::{VersionLine, VersionPin, version_baseline, would_change, written_version_tag};
-use super::releases::ReleaseCatalog;
+use super::releases::{ReleaseCatalog, Upgrade};
 use super::repository::{LookupFailure, Repository};
 use super::types::{AuditIssue, PlanReason, PlannedChange, ResolvedReference};
 
@@ -34,24 +34,26 @@ pub(super) fn propose(
     };
     let candidate = match (mismatch, version_baseline(reference)) {
         // Never use an incorrect provenance comment as a baseline for a bump.
-        (Some(comment), _) => releases.exact(comment).map(str::to_owned),
+        (Some(comment), _) => releases.exact(comment).map(|tag| (tag.to_owned(), None)),
         (_, VersionPin::Unknown) => None,
         (_, VersionPin::Exact(current)) => releases
             .newer(&current, config.update)
+            .map(bump_target)
             .or_else(|| {
                 // A current tag or abbreviated commit may still need a full SHA.
                 if pin_sha && reference.pin_kind != PinKind::FullSha {
-                    written_version_tag(reference).and_then(|tag| releases.exact(tag))
+                    let tag = releases.exact(written_version_tag(reference)?)?;
+                    Some((tag.to_owned(), None))
                 } else {
                     None
                 }
-            })
-            .map(str::to_owned),
+            }),
         (_, VersionPin::Floating(line)) if config.pin == PinMode::Auto && !pin_sha => {
-            let Some((tag, alias)) = releases.next_line(line, config.update) else {
+            let Some((upgrade, alias)) = releases.next_line(line, config.update) else {
                 return Ok(None);
             };
-            Some(verified_alias(repository, releases, tag, alias)?)
+            let tag = verified_alias(repository, releases, upgrade.tag, alias)?;
+            Some((tag, Some(upgrade.level)))
         }
         (_, VersionPin::Floating(line)) => line_target(
             &resolved.current.sha,
@@ -59,10 +61,9 @@ pub(super) fn propose(
             config.update,
             repository,
             line,
-        )?
-        .map(str::to_owned),
+        )?,
     };
-    let Some(tag) = candidate else {
+    let Some((tag, bump)) = candidate else {
         return Ok(None);
     };
     let target = repository.resolve(&tag)?;
@@ -74,14 +75,16 @@ pub(super) fn propose(
     let same_commit = target.sha.eq_ignore_ascii_case(&resolved.current.sha);
     let reason = if mismatch.is_some() {
         PlanReason::RePinSha
-    } else if same_commit && pin_sha && reference.pin_kind != PinKind::FullSha {
-        PlanReason::PinToSha
-    } else if same_commit {
-        PlanReason::AlreadyUpToDate
-    } else {
+    } else if let Some(level) = bump
+        && !same_commit
+    {
         PlanReason::SemverBump {
-            level: config.update.to_string(),
+            level: level.to_string(),
         }
+    } else if pin_sha && reference.pin_kind != PinKind::FullSha {
+        PlanReason::PinToSha
+    } else {
+        PlanReason::AlreadyUpToDate
     };
     let planned = PlannedChange {
         from_ref: reference.git_ref.clone().unwrap_or_default(),
@@ -92,6 +95,10 @@ pub(super) fn propose(
         reason,
     };
     Ok(would_change(reference, &planned).then_some(planned))
+}
+
+fn bump_target(upgrade: Upgrade<'_>) -> (String, Option<UpdateLevel>) {
+    (upgrade.tag.to_owned(), Some(upgrade.level))
 }
 
 /// Keep the original precision only when the alias points to the chosen release.
@@ -112,18 +119,18 @@ fn verified_alias(
     }
 }
 
-fn line_target<'a>(
+fn line_target(
     current_sha: &str,
-    releases: &'a ReleaseCatalog,
+    releases: &ReleaseCatalog,
     update: UpdateLevel,
     repository: &mut Repository<'_>,
     line: VersionLine,
-) -> Result<Option<&'a str>, LookupFailure> {
+) -> Result<Option<(String, Option<UpdateLevel>)>, LookupFailure> {
     let Some(latest) = releases.latest_on_line(line) else {
         return Ok(None);
     };
     if current_sha.eq_ignore_ascii_case(&repository.resolve(latest)?.sha) {
-        return Ok(Some(latest));
+        return Ok(Some((latest.to_owned(), None)));
     }
     let Some(current) = infer_version_on_line(current_sha, releases, line, repository)? else {
         // The major-line ref may be ahead of every published release. Never
@@ -135,7 +142,7 @@ fn line_target<'a>(
     } else {
         UpdateLevel::Minor
     };
-    Ok(releases.newer(&current, level))
+    Ok(releases.newer(&current, level).map(bump_target))
 }
 
 /// Resolve newest first and stop as soon as the current SHA is identified.

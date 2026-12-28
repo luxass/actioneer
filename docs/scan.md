@@ -190,6 +190,10 @@ One row per `uses:` reference:
 - In SHA mode, convert an eligible current tag or verified short SHA even without a newer release.
 - Skip plans that change neither the pin nor the comment.
 
+For a `semver-bump`, the JSON plan reports the largest version component that changed in `reason.level`.
+For example, `v4.1.0` to `v4.2.1` is a minor update even with `--update major`.
+When expanding a floating pin, compare the selected release with the release identified by the current commit.
+
 ### Apply
 
 `scan::apply(root, report, targets, config, dry_run)` groups targets by file and indexes the scanned lines.

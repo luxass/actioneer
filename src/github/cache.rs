@@ -74,11 +74,7 @@ pub(super) fn ref_path(
     git_ref: &str,
 ) -> PathBuf {
     let encoded = encode_ref(git_ref);
-    cache
-        .path()
-        .join("github")
-        .join(owner)
-        .join(repo)
+    repository_dir(cache, owner, repo)
         .join("refs")
         .join(kind)
         .join(format!("{encoded}.json"))
@@ -86,13 +82,18 @@ pub(super) fn ref_path(
 
 /// Compute the cache path for a repository's release or tag index.
 pub(super) fn index_path(cache: &CacheDir, owner: &str, repo: &str, resource: &str) -> PathBuf {
+    repository_dir(cache, owner, repo)
+        .join(resource)
+        .join("index.json")
+}
+
+/// GitHub ignores letter case in repository names, so `Actions/Cache` and `actions/cache` share entries.
+fn repository_dir(cache: &CacheDir, owner: &str, repo: &str) -> PathBuf {
     cache
         .path()
         .join("github")
-        .join(owner)
-        .join(repo)
-        .join(resource)
-        .join("index.json")
+        .join(owner.to_ascii_lowercase())
+        .join(repo.to_ascii_lowercase())
 }
 
 /// Online reads require a timestamp within the past hour. Offline reads ignore age.
@@ -146,6 +147,19 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let cache = resolve_cache_dir_with(Some(dir.path().to_str().unwrap())).unwrap();
         (dir, cache)
+    }
+
+    #[test]
+    fn a_repository_has_one_cache_directory_in_any_letter_case() {
+        let (_dir, cache) = temp_cache();
+        assert_eq!(
+            index_path(&cache, "Actions", "Cache", "tags"),
+            index_path(&cache, "actions", "cache", "tags")
+        );
+        assert_eq!(
+            ref_path(&cache, "Actions", "Cache", "tags", "v4"),
+            ref_path(&cache, "actions", "cache", "tags", "v4")
+        );
     }
 
     #[test]

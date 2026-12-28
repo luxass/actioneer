@@ -201,7 +201,6 @@ fn resolve_repositories(
             && !git_ref.is_empty()
         {
             let key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
-            // The first spelling is also the on-disk cache key on case-sensitive filesystems.
             let (_, _, rows) = groups
                 .entry(key)
                 .or_insert_with(|| (owner.clone(), repo.clone(), Vec::new()));

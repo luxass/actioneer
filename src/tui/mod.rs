@@ -10,8 +10,8 @@ use crossterm::{
     cursor::{Hide, MoveToColumn, Show},
     execute,
     terminal::{
-        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
-        enable_raw_mode, size,
+        Clear, ClearType, DisableLineWrap, EnableLineWrap, EnterAlternateScreen,
+        LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
     },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
@@ -49,7 +49,9 @@ impl TerminalOps for CrosstermTerminalOps {
 
     fn enter_picker(&mut self) -> io::Result<()> {
         if self.compact {
-            execute!(stdout(), Hide)
+            // A terminal can draw a symbol wider than measured. Without wrapping,
+            // that clips one row instead of shifting every row below it.
+            execute!(stdout(), Hide, DisableLineWrap)
         } else {
             execute!(stdout(), EnterAlternateScreen)
         }
@@ -59,6 +61,7 @@ impl TerminalOps for CrosstermTerminalOps {
         if self.compact {
             execute!(
                 stdout(),
+                EnableLineWrap,
                 Show,
                 MoveToColumn(0),
                 Clear(ClearType::FromCursorDown)

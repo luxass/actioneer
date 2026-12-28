@@ -111,6 +111,7 @@ Below 28 columns or 4 rows, the TUI shows a resize message and accepts only quit
 
 - Both layouts restore the previous terminal input mode on exit.
 - The compact picker clears its rows and restores the cursor. Only the rich picker switches to the alternate screen.
+- The compact picker turns off line wrapping while it is open. A terminal that draws a symbol wider than expected clips that row.
 - Partial initialization and event-loop errors restore every state that was
   successfully entered before returning the error.
 - Normal exits restore explicitly; the guard also restores best-effort during

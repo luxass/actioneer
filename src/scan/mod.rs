@@ -444,3 +444,34 @@ fn resolve_comment_tag(
     }
     Ok(CommentTagResolution::NotApplicable)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_lines_hold_the_scanned_line_of_each_located_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let workflow = concat!(
+            "jobs:\n  build:\n    steps:\n",
+            "      - uses: ./local   # first\n",
+            "\n",
+            "      - run: |\n          uses: docker://not-a-step\n",
+            "      - uses: 'docker://alpine:3'\n",
+        );
+        std::fs::write(root.path().join("ci.yml"), workflow).unwrap();
+        let config = ActioneerConfig {
+            offline: true,
+            ..Default::default()
+        };
+        let client = GitHubClient::new(&config, None);
+        let mut sources = SourceLines::new();
+        let targets = [PathBuf::from("ci.yml")];
+        scan_with_source_lines(root.path(), &targets, &config, &client, Some(&mut sources))
+            .unwrap();
+        let lines = &sources[Path::new("ci.yml")];
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[&4], "      - uses: ./local   # first");
+        assert_eq!(lines[&8], "      - uses: 'docker://alpine:3'");
+    }
+}

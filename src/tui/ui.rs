@@ -418,11 +418,8 @@ fn fit_name(name: &str, width: u16) -> String {
     if let Some((_, name)) = name.rsplit_once('/') {
         // A whole checkout or setup-node is easier to distinguish than acti…ckout.
         let last = Span::raw(name).width();
-        if last == width || last + 1 == width {
-            return name.to_owned();
-        }
-        if last + 2 <= width {
-            head = head.min(width - last - 2);
+        if last < width {
+            head = head.min(width.saturating_sub(last + 2));
         }
     }
     let tail = cells - (width - 1 - head);
@@ -576,7 +573,10 @@ mod tests {
     #[test]
     fn display_limits_respect_cell_width_and_prefer_complete_action_names() {
         assert_eq!(fit_name("actions/checkout", 10), "…/checkout");
-        assert_eq!(fit_name("actions/setup-node", 10), "setup-node");
+        // An ellipsis always marks the omitted owner.
+        assert_eq!(fit_name("actions/setup-node", 11), "…setup-node");
+        assert_eq!(fit_name("actions/setup-node", 10), "acti…-node");
+        assert_eq!(fit_name("aws-actions/setup-node", 10), "aws-…-node");
         assert_eq!(wrap_text("ab部署cdef", 5, 2), ["ab部", "署…ef"]);
         assert!(!has_preview_space(79, 24));
         assert!(!has_preview_space(120, 17));

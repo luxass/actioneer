@@ -144,7 +144,9 @@ fn line_target(
         _ if line.minor.is_some() => UpdateLevel::Patch,
         _ => UpdateLevel::Minor,
     };
-    Ok(releases.newer(&current, level).map(bump_target))
+    let newer = releases.newer(&current, level).map(bump_target);
+    // Without an allowed update, still expand the pin to the release it points to.
+    Ok(newer.or_else(|| Some((releases.exact(&format!("v{current}"))?.to_owned(), None))))
 }
 
 /// Resolve newest first and stop as soon as the current SHA is identified.

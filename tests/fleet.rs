@@ -309,11 +309,11 @@ fn compatible_limits_pre_one_updates_without_changing_the_default() {
     let audit = cli(&root, &["audit", "--pin", "auto"], 1);
     assert_eq!(audit["stats"]["config_blocked"], 3);
     let applied = cli(&root, &["update", "--apply"], 0);
-    assert_eq!(applied["applied"].as_array().unwrap().len(), 4);
+    assert_eq!(applied["applied"].as_array().unwrap().len(), 5);
     let written = fs::read_to_string(root.path().join(".github/workflows/ci-000.yml")).unwrap();
     assert_eq!(written.matches(&format!("@{NEW_SHA} # v0.5.9")).count(), 3);
-    assert!(written.contains("org/tools@v0.0\n"));
-    assert!(written.contains(&format!("@{OLD_SHA} # v0.0.1")));
+    // v0.0 cannot move to v0.0.2, but it is still pinned to the release it points to.
+    assert_eq!(written.matches(&format!("@{OLD_SHA} # v0.0.1")).count(), 2);
     assert_eq!(cli(&root, &["update"], 0), serde_json::json!([]));
     let override_plan = cli(&root, &["update", "--update", "minor"], 0);
     assert_eq!(override_plan[0]["to"]["version"], "v0.6.0");

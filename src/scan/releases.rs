@@ -237,6 +237,14 @@ mod tests {
             let chosen = catalog.newer(&current, UpdateLevel::Compatible);
             assert_eq!(chosen.map(|upgrade| upgrade.tag), expected, "{current}");
         }
+        // From v1 onward, a floating minor tag moves as it does with `minor`.
+        let line = |major| VersionLine {
+            major,
+            minor: Some(1),
+        };
+        let alias = |major| catalog.next_line(line(major), UpdateLevel::Compatible);
+        assert_eq!(alias(1).map(|(_, alias)| alias).as_deref(), Some("v1.5"));
+        assert!(alias(0).is_none());
     }
 
     #[test]

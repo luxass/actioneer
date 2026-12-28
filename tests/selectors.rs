@@ -1,6 +1,7 @@
 //! Action selectors shared by CLI commands and repository configuration.
 
 use std::fs;
+use std::process::Command;
 
 use actioneer::{cli::Cli, config::ActioneerConfig, github::GitHubClient, scan::scan_workspace};
 use clap::Parser;
@@ -49,6 +50,35 @@ fn repository_exclusions_cover_subpaths_and_leave_unmatched_inventory() {
         ]
     );
     assert!(selected("", &["--include", "org/ci/.github/workflows/publish.yml"]).is_empty());
+    // A wildcard pattern still has to match the whole name.
+    assert!(
+        selected(
+            "",
+            &["--include", "actions/c*k", "--include", "actions/heck*"]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn plain_output_reports_how_many_references_the_filters_skipped() {
+    let root = tempfile::tempdir().unwrap();
+    let workflow = "jobs:\n  test:\n    steps:\n      - uses: actions/checkout@main\n      - uses: docker://alpine:3\n";
+    fs::write(root.path().join("ci.yml"), workflow).unwrap();
+    for command in ["audit", "update"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_actioneer"))
+            .current_dir(root.path())
+            .env("ACTIONEER_CACHE", root.path().join("cache"))
+            .args([command, "ci.yml", "--offline", "--mode", "plain"])
+            .args(["--include", "actions/chekout"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Filters skipped 2 reference(s)."),
+            "{stdout}"
+        );
+    }
 }
 
 #[test]

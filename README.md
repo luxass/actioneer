@@ -118,7 +118,9 @@ actioneer update .github/workflows/ci.yml --include actions/cache --include org/
 Omit the `@ref`. The `*` wildcard matches zero or more characters. Quote wildcard patterns so the shell passes them to Actioneer.
 
 Repeat either flag before or after `audit` or `update`. If you supply includes, a reference must match at least one of them.
+An include also leaves local actions and Docker images out of the report, because they cannot match a pattern.
 Exclusions always win. Actioneer skips lookups for filtered references, so their lookup failures cannot block `--apply`.
+Plain output and the audit JSON report how many references the filters skipped. A misspelled pattern shows up there as an unexpected count.
 
 To set defaults, add nonempty lists to `.github/actioneer.toml`:
 

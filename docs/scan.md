@@ -165,6 +165,7 @@ With no includes, start with all references. Otherwise, keep only references tha
 Then remove any reference that matches an exclusion. Local calls and Docker images never match a selector.
 
 Count all scanned files, but build report rows only for selected references. Filter before grouping repositories or resolving pins.
+`ScanStats::filtered` counts the references left out. Plain audit and update output print it as `Filters skipped N reference(s).`
 Skipped references cause no lookups, findings, or edits. Audit, plans, the TUI, and bulk apply use the same filtered report.
 
 ## Shared types

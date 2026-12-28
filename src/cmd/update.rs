@@ -128,6 +128,9 @@ fn render_plan_plain(report: &ScanReport, config: &ActioneerConfig) {
             "Scanned {} workflow(s), {} reference(s).",
             report.stats.workflows, report.stats.references
         );
+        if report.stats.filtered > 0 {
+            println!("Filters skipped {} reference(s).", report.stats.filtered);
+        }
         if report.stats.blocked > 0 {
             println!(
                 "{} reference(s) blocked by audit rules.",

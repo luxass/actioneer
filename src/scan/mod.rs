@@ -131,6 +131,7 @@ pub fn scan_workspace(
     client: &GitHubClient,
 ) -> Result<ScanReport, ScanError> {
     let documents = load_documents(root, workflow_paths)?;
+    let found: usize = documents.values().map(|d| d.references.len()).sum();
     let mut workflows = Vec::with_capacity(documents.len());
     for (path, document) in documents {
         let references = document
@@ -154,6 +155,7 @@ pub fn scan_workspace(
     for row in workflows.iter().flat_map(|workflow| &workflow.references) {
         stats.record(row);
     }
+    stats.filtered = found - stats.references;
     Ok(ScanReport { workflows, stats })
 }
 

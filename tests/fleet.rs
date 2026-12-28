@@ -569,6 +569,7 @@ fn selectors_skip_lookups_and_edits_without_changing_local_action_discovery() {
         scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
     server.assert_requests(&[CURRENT, RELEASES, TARGET]);
     assert_eq!(report.stats.references, 4);
+    assert_eq!(report.stats.filtered, 6);
     assert_eq!(report.stats.planned, 4);
     assert_eq!(
         cli(&root, &["audit"], 0),

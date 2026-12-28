@@ -154,6 +154,8 @@ pub struct ScanStats {
     pub workflows: usize,
     /// Number of `uses:` references that pass the action selectors.
     pub references: usize,
+    /// Number of `uses:` references that the action selectors left out.
+    pub filtered: usize,
     /// References receiving full primary audit rules.
     pub primary: usize,
     /// References inventoried under secondary audit rules.

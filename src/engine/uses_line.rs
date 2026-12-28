@@ -227,6 +227,18 @@ mod tests {
     }
 
     #[test]
+    fn inline_edits_follow_the_step_field_not_matching_text() {
+        let line = "  - { with: { uses: org/tool@v1 }, uses: org/tool@v1 }";
+        let uses = split_source_line(line).unwrap();
+        assert_eq!(
+            uses.replace_in(line, "org/tool@v2", None),
+            "  - { with: { uses: org/tool@v1 }, uses: org/tool@v2 }",
+        );
+        // An edit to an anchored value would also change every alias.
+        assert!(split_source_line("  - { uses: &pin org/tool@v1, name: *pin }").is_none());
+    }
+
+    #[test]
     fn split_keeps_spacing_and_quoted_hashes() {
         let line = "  -   uses:  'owner/repo@ref#1'  #  tag  ";
         let parts = split(line).unwrap();

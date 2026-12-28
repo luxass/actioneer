@@ -243,7 +243,7 @@ Repeated values have distinct positions. Text inside a `run:` script cannot clai
 
 If the parser must copy the value, the engine keeps the reference without a line number.
 The same rule applies to multi-step inline sequences and shared positions such as YAML aliases.
-The engine does not expand YAML merge keys or rewrite shared anchors.
+The engine does not expand YAML merge keys. A step that another job reuses through a merge key is updated once, where it is written.
 If an update needs a line that the engine cannot locate, the scanner reports `ResolutionFailed`.
 Apply parses the file again to make sure that the line still belongs to the same job.
 

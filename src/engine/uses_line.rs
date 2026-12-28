@@ -61,6 +61,11 @@ pub fn split(line: &str) -> Option<UsesLine> {
 /// Locate an edit in a complete source line. Unlike the public split/join pair,
 /// the caller keeps the original line and replaces only the value and comment.
 pub(crate) fn split_source_line(line: &str) -> Option<UsesLine> {
+    // YAML also ends a line at these characters, so the text after one is a separate YAML line.
+    let text = line.trim_end_matches(['\r', '\n']);
+    if text.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
     split(line).or_else(|| split_inline_mapping(line))
 }
 
@@ -72,7 +77,7 @@ fn split_inline_mapping(line: &str) -> Option<UsesLine> {
         uses: &'a str,
     }
 
-    if !line.contains("uses:") {
+    if !line.contains("uses") {
         return None;
     }
     let entry = line.trim_start_matches([' ', '\t']);
@@ -86,30 +91,25 @@ fn split_inline_mapping(line: &str) -> Option<UsesLine> {
     if !body.starts_with(['{', '[']) {
         return None;
     }
-    // Only a comment after the closing delimiter belongs to the pin. Parse
-    // the complete prefix below so a delimiter inside quotes cannot match.
-    let marker = body.match_indices('#').find(|(i, _)| {
-        let prefix = &body[..*i];
-        prefix.ends_with([' ', '\t']) && prefix.trim_end().ends_with(['}', ']'])
-    });
-    let (flow, comment) = match marker {
-        Some((index, _)) => {
-            let text = body[index + 1..].trim();
-            (&body[..index], (!text.is_empty()).then(|| text.to_owned()))
-        }
-        None => (body, None),
-    };
-    if !flow.trim_end().ends_with(['}', ']']) {
-        return None;
-    }
-    let field = if flow.starts_with('{') {
-        serde_yaml::from_str::<Mapping<'_>>(flow).ok()?
-    } else if key == "steps" {
-        let [step] = serde_yaml::from_str::<[Mapping<'_>; 1]>(flow).ok()?;
-        step
-    } else {
-        return None;
-    };
+    // A `#` after whitespace starts the comment unless it is inside a quoted
+    // string. Only the real one leaves a complete mapping before it.
+    let comment_starts = body
+        .match_indices('#')
+        .map(|(index, _)| index)
+        .filter(|&index| body[..index].ends_with([' ', '\t']));
+    let (field, end) = comment_starts.chain([body.len()]).find_map(|end| {
+        let flow = &body[..end];
+        let field = if flow.starts_with('{') {
+            serde_yaml::from_str::<Mapping<'_>>(flow).ok()?
+        } else if key == "steps" {
+            let [step] = serde_yaml::from_str::<[Mapping<'_>; 1]>(flow).ok()?;
+            step
+        } else {
+            return None;
+        };
+        Some((field, end))
+    })?;
+    let comment = body.get(end + 1..).map(str::trim);
     // A borrowed scalar identifies its exact offset even if a name or input
     // contains identical text. Reject aliases and nonliteral spellings.
     let start = field
@@ -125,14 +125,19 @@ fn split_inline_mapping(line: &str) -> Option<UsesLine> {
     } else {
         (prefix, QuoteStyle::None)
     };
-    if !head.trim_end().ends_with("uses:") || field.uses.is_empty() {
+    // An anchor or a tag between the key and the value would not survive the edit.
+    let written_key = head.trim_end();
+    let direct = ["uses:", "\"uses\":", "'uses':"]
+        .iter()
+        .any(|key| written_key.ends_with(key));
+    if !direct || field.uses.is_empty() {
         return None;
     }
     Some(UsesLine {
         head: head.to_owned(),
         value: field.uses.to_owned(),
         quote,
-        comment,
+        comment: comment.filter(|text| !text.is_empty()).map(str::to_owned),
     })
 }
 
@@ -236,6 +241,35 @@ mod tests {
         );
         // An edit to an anchored value would also change every alias.
         assert!(split_source_line("  - { uses: &pin org/tool@v1, name: *pin }").is_none());
+    }
+
+    #[test]
+    fn a_line_break_inside_a_source_line_is_refused() {
+        for line_break in ['\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let inline = format!("  - {{ uses: org/tool@v1 }} #{line_break}  - {{ run: hi }}");
+            let block = format!("  - uses: org/tool@v1 #{line_break}  - run: hi");
+            assert!(split_source_line(&inline).is_none(), "{inline:?}");
+            assert!(split_source_line(&block).is_none(), "{block:?}");
+        }
+        assert!(split_source_line("  - uses: org/tool@v1 # v1\r\n").is_some());
+    }
+
+    #[test]
+    fn inline_edits_accept_quoted_keys_and_comment_markers_inside_strings() {
+        let line = r#"  - {"uses":"org/tool@v1", with: { a: "${{ x }} # n" } } # v1 keep"#;
+        let uses = split_source_line(line).unwrap();
+        assert_eq!(uses.comment.as_deref(), Some("v1 keep"));
+        assert_eq!(
+            uses.replace_in(line, "org/tool@v2", Some("v2 keep")),
+            line.replace("v1", "v2"),
+        );
+        let line = "  - { 'uses': org/tool@v1, name: 'a } # b' }";
+        let uses = split_source_line(line).unwrap();
+        assert_eq!(uses.comment, None);
+        assert_eq!(
+            uses.replace_in(line, "org/tool@v2", Some("v2")),
+            format!("{} # v2", line.replace("v1", "v2")),
+        );
     }
 
     #[test]

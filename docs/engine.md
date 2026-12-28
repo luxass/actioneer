@@ -236,12 +236,14 @@ It then scans source lines for standalone `uses:` and `- uses:` entries and thes
 - A one-step sequence: `steps: [{ uses: org/action@v1 }]`
 - A reusable workflow job: `build: { uses: org/repo/.github/workflows/build.yml@v1 }`
 
-For inline YAML, the engine parses the mapping separately to find its direct `uses:` field.
+For inline YAML, the engine parses the mapping separately to find its direct `uses:` field. The key can be quoted.
+A `#` inside a quoted string does not start the comment.
 The parser does not search for matching text inside a name, input, or script.
 Both the start position and the value must match before the engine records a line number and comment.
 Repeated values have distinct positions. Text inside a `run:` script cannot claim the line of a real reference.
 
 If the parser must copy the value, the engine keeps the reference without a line number.
+It does the same for a line that contains a carriage return, U+0085, U+2028, or U+2029 before its end. YAML ends a line at each of these characters.
 The same rule applies to multi-step inline sequences and shared positions such as YAML aliases.
 The engine does not expand YAML merge keys. A step that another job reuses through a merge key is updated once, where it is written.
 If an update needs a line that the engine cannot locate, the scanner reports `ResolutionFailed`.

@@ -137,12 +137,16 @@ fn line_target(
         // invent a baseline and accidentally downgrade it to an older commit.
         return Ok(None);
     };
-    let level = if line.minor.is_some() || update == UpdateLevel::Patch {
-        UpdateLevel::Patch
-    } else {
-        UpdateLevel::Minor
+    // Respect both the written line and the policy for the inferred version.
+    let level = match update {
+        UpdateLevel::Compatible if current.major == 0 => UpdateLevel::Compatible,
+        UpdateLevel::Patch => UpdateLevel::Patch,
+        _ if line.minor.is_some() => UpdateLevel::Patch,
+        _ => UpdateLevel::Minor,
     };
-    Ok(releases.newer(&current, level).map(bump_target))
+    let newer = releases.newer(&current, level).map(bump_target);
+    // Without an allowed update, still expand the pin to the release it points to.
+    Ok(newer.or_else(|| Some((releases.exact(&format!("v{current}"))?.to_owned(), None))))
 }
 
 /// Resolve newest first and stop as soon as the current SHA is identified.

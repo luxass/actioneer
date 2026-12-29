@@ -114,6 +114,10 @@ impl ReleaseCatalog {
         line: VersionLine,
         level: UpdateLevel,
     ) -> Option<(Upgrade<'_>, String)> {
+        // Before v1, moving to another minor line is not caret-compatible.
+        if level == UpdateLevel::Compatible && line.major == 0 {
+            return None;
+        }
         let target = self.eligible().find(|r| {
             let version = &r.version;
             if version.major != line.major {
@@ -129,21 +133,21 @@ impl ReleaseCatalog {
     }
 
     pub(super) fn newer(&self, current: &Version, level: UpdateLevel) -> Option<Upgrade<'_>> {
+        let line = VersionLine {
+            major: current.major,
+            minor: Some(current.minor),
+        };
         self.eligible()
             .take_while(|r| r.version.cmp_precedence(current).is_gt())
             .find(|r| match level {
-                UpdateLevel::Patch => {
-                    r.version.major == current.major && r.version.minor == current.minor
+                UpdateLevel::Compatible if current.major == 0 => {
+                    current.minor != 0 && line.contains(&r.version)
                 }
-                UpdateLevel::Minor => r.version.major == current.major,
+                UpdateLevel::Compatible | UpdateLevel::Minor => r.version.major == current.major,
+                UpdateLevel::Patch => line.contains(&r.version),
                 UpdateLevel::Major => true,
             })
-            .map(|r| {
-                r.upgrade_from(VersionLine {
-                    major: current.major,
-                    minor: Some(current.minor),
-                })
-            })
+            .map(|r| r.upgrade_from(line))
     }
 
     /// A floating alias can have its own publication date or prerelease flag.
@@ -213,6 +217,34 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn compatible_follows_the_first_nonzero_version_component() {
+        let catalog = ReleaseCatalog::new(
+            ["v0.0.2", "v0.1.1", "v0.2.0", "v1.5.0", "v2.0.0"]
+                .into_iter()
+                .map(release)
+                .collect(),
+            None,
+        );
+        for (current, expected) in [
+            (Version::new(0, 0, 0), None),
+            (Version::new(0, 0, 1), None),
+            (Version::new(0, 1, 0), Some("v0.1.1")),
+            (Version::new(1, 1, 0), Some("v1.5.0")),
+        ] {
+            let chosen = catalog.newer(&current, UpdateLevel::Compatible);
+            assert_eq!(chosen.map(|upgrade| upgrade.tag), expected, "{current}");
+        }
+        // From v1 onward, a floating minor tag moves as it does with `minor`.
+        let line = |major| VersionLine {
+            major,
+            minor: Some(1),
+        };
+        let alias = |major| catalog.next_line(line(major), UpdateLevel::Compatible);
+        assert_eq!(alias(1).map(|(_, alias)| alias).as_deref(), Some("v1.5"));
+        assert!(alias(0).is_none());
     }
 
     #[test]

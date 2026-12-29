@@ -46,7 +46,7 @@ impl FromStr for PinMode {
     }
 }
 
-/// Which semver component to target when updating.
+/// Which version changes to allow when updating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateLevel {
@@ -57,6 +57,8 @@ pub enum UpdateLevel {
     Minor,
     /// Allow updates within the current major and minor version.
     Patch,
+    /// Keep the first nonzero version component fixed, as in a semver caret requirement.
+    Compatible,
 }
 
 impl fmt::Display for UpdateLevel {
@@ -65,6 +67,7 @@ impl fmt::Display for UpdateLevel {
             Self::Major => write!(f, "major"),
             Self::Minor => write!(f, "minor"),
             Self::Patch => write!(f, "patch"),
+            Self::Compatible => write!(f, "compatible"),
         }
     }
 }
@@ -77,8 +80,9 @@ impl FromStr for UpdateLevel {
             "major" => Ok(Self::Major),
             "minor" => Ok(Self::Minor),
             "patch" => Ok(Self::Patch),
+            "compatible" => Ok(Self::Compatible),
             _ => Err(format!(
-                "unknown update level {s:?}; expected \"major\", \"minor\", or \"patch\""
+                "unknown update level {s:?}; expected \"major\", \"minor\", \"patch\", or \"compatible\""
             )),
         }
     }
@@ -213,7 +217,7 @@ impl FromStr for OutputMode {
 pub struct ActioneerConfig {
     /// Output pin representation used when applying updates.
     pub pin: PinMode,
-    /// Largest semver component that may change during routine updates.
+    /// Version policy for routine updates.
     pub update: UpdateLevel,
     /// Whether branch-pinned references are excluded from processing.
     pub skip_branches: bool,

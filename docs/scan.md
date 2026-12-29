@@ -180,7 +180,11 @@ One row per `uses:` reference:
 - Use `ActionReference::is_updatable()` to select actions and remote job-level workflow calls.
 - Select the highest eligible stable `v`-prefixed version. Ignore prereleases and build metadata for version increases.
 - For exact versions, `patch` keeps the same major and minor, `minor` keeps the major, and `major` allows any newer release.
+- `compatible` keeps the major version from `v1` onward. For `v0.x.y` with nonzero `x`, it allows only patch updates.
+  For `v0.0.y`, it allows pin conversion but no version increase. These limits also apply to a version inferred from a floating pin.
+  In `auto` mode, a floating tag below `v1` stays on its written line. Audit reports newer blocked lines under the same policy.
 - In `sha` and `tag` modes, expand `v4` within major 4 and `v4.1` within minor 4.1. Do not guess an unknown baseline.
+  If the update level allows nothing newer, expand the pin to the release that it points to today.
 - In `auto` mode, keep tags as tags and commit pins as full SHAs. A floating tag changes only when its written components change.
   For example, `--update minor` can move `v4.1` to `v4.2` but leaves `v4` alone. `--update major` can move `v4` to `v5`.
   Use the shorter tag only if it points to the selected commit and its own release meets the age and prerelease rules.

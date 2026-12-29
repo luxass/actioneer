@@ -3,9 +3,7 @@ use ratatui::style::{Color, Modifier, Style};
 /// Default body text.
 const FG: Color = Color::Rgb(205, 210, 218);
 /// Secondary / de-emphasized copy.
-const FG_DIM: Color = Color::Rgb(115, 120, 132);
-/// Emphasis without shouting.
-const FG_BRIGHT: Color = Color::Rgb(235, 238, 242);
+const FG_DIM: Color = Color::Rgb(148, 155, 175);
 
 /// Product name — soft violet, distinct from column accents.
 const BRAND: Color = Color::Rgb(175, 155, 225);
@@ -19,9 +17,9 @@ const WORKFLOW: Color = Color::Rgb(120, 195, 205);
 /// Table: action references (package-like).
 const ACTION: Color = Color::Rgb(215, 185, 125);
 /// Table: current pin — muted, receding.
-const FROM: Color = Color::Rgb(130, 135, 148);
+const FROM: Color = Color::Rgb(167, 174, 191);
 /// Table: target pin — positive forward motion.
-const TO: Color = Color::Rgb(125, 195, 145);
+const TO: Color = Color::Rgb(137, 214, 161);
 
 const SUCCESS: Color = Color::Rgb(125, 195, 145);
 const WARN: Color = Color::Rgb(220, 175, 105);
@@ -29,7 +27,7 @@ const ERROR: Color = Color::Rgb(225, 125, 125);
 
 const BORDER: Color = Color::Rgb(65, 70, 82);
 /// Full-width selected row band.
-const SELECTION_BG: Color = Color::Rgb(48, 52, 68);
+const SELECTION_BG: Color = Color::Rgb(52, 59, 80);
 
 pub(super) fn bold_brand() -> Style {
     Style::default().fg(BRAND).add_modifier(Modifier::BOLD)
@@ -59,20 +57,12 @@ pub(super) fn info() -> Style {
     Style::default().fg(FG)
 }
 
-pub(super) fn value() -> Style {
-    Style::default().fg(FG)
-}
-
 pub(super) fn muted() -> Style {
     Style::default().fg(FG_DIM)
 }
 
 pub(super) fn border() -> Style {
     Style::default().fg(BORDER)
-}
-
-pub(super) fn panel_title() -> Style {
-    Style::default().fg(FG_BRIGHT).add_modifier(Modifier::BOLD)
 }
 
 pub(super) fn key() -> Style {
@@ -92,7 +82,7 @@ pub(super) fn checkbox(checked: bool) -> Style {
 }
 
 pub(super) fn workflow() -> Style {
-    Style::default().fg(WORKFLOW)
+    Style::default().fg(WORKFLOW).add_modifier(Modifier::BOLD)
 }
 
 pub(super) fn action_ref() -> Style {
@@ -105,14 +95,6 @@ pub(super) fn from_ref() -> Style {
 
 pub(super) fn to_ref() -> Style {
     Style::default().fg(TO)
-}
-
-pub(super) fn column_from() -> Style {
-    Style::default().fg(FROM).add_modifier(Modifier::BOLD)
-}
-
-pub(super) fn column_to() -> Style {
-    Style::default().fg(TO).add_modifier(Modifier::BOLD)
 }
 
 /// Full-width row highlight (painted behind the table, not per-cell).

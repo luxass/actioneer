@@ -3,12 +3,13 @@
 use std::{fs, path::Path};
 
 use actioneer::{
-    cli::ConfigArgs,
+    cli::{Cli, ConfigArgs},
     config::{
-        ActioneerConfig, DurationUnit, OutputMode, PinMode, RelativeDuration, UpdateLevel,
+        ActioneerConfig, DurationUnit, OutputMode, PinMode, RelativeDuration, TuiMode, UpdateLevel,
         find_config, load, load_config,
     },
 };
+use clap::Parser;
 
 fn write_github_config(root: &Path, content: &str) {
     let github = root.join(".github");
@@ -28,6 +29,7 @@ fn defaults_when_no_config_file() {
     assert!(!cfg.offline);
     assert!(!cfg.no_cache);
     assert!(cfg.mode.is_none());
+    assert_eq!(cfg.tui, TuiMode::Auto);
 }
 
 #[test]
@@ -84,6 +86,7 @@ fn load_config_partial_falls_back_to_defaults() {
     assert_eq!(cfg.pin, PinMode::Tag);
     assert_eq!(cfg.update, UpdateLevel::Minor); // default
     assert!(!cfg.skip_branches); // default
+    assert_eq!(cfg.tui, TuiMode::Auto);
 }
 
 #[test]
@@ -256,6 +259,45 @@ fn load_config_mode_defaults_to_none() {
     write_github_config(dir.path(), "");
     let cfg = load(dir.path()).unwrap();
     assert!(cfg.mode.is_none());
+}
+
+#[test]
+fn tui_mode_names_match_in_toml_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, mode) in [
+        ("auto", TuiMode::Auto),
+        ("compact", TuiMode::Compact),
+        ("rich", TuiMode::Rich),
+    ] {
+        write_github_config(dir.path(), &format!(r#"tui = "{name}""#));
+        assert_eq!(load(dir.path()).unwrap().tui, mode);
+        let cli = Cli::try_parse_from(["actioneer", "update", "--tui", name]).unwrap();
+        assert_eq!(cli.config.tui, Some(mode));
+        assert_eq!(mode.to_string(), name);
+    }
+}
+
+#[test]
+fn tui_cli_overrides_file_only_when_supplied() {
+    let dir = tempfile::tempdir().unwrap();
+    write_github_config(dir.path(), r#"tui = "compact""#);
+    let mut cfg = load(dir.path()).unwrap();
+
+    let cli = Cli::try_parse_from(["actioneer", "update"]).unwrap();
+    cfg.apply_overrides(&cli.config);
+    assert_eq!(cfg.tui, TuiMode::Compact);
+
+    let cli = Cli::try_parse_from(["actioneer", "--tui", "auto", "update"]).unwrap();
+    cfg.apply_overrides(&cli.config);
+    assert_eq!(cfg.tui, TuiMode::Auto);
+}
+
+#[test]
+fn invalid_tui_mode_is_rejected_in_toml_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    write_github_config(dir.path(), r#"tui = "plain""#);
+    assert!(load(dir.path()).is_err());
+    assert!(Cli::try_parse_from(["actioneer", "update", "--tui", "plain"]).is_err());
 }
 
 #[test]

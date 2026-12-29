@@ -5,8 +5,10 @@
 
 ## Overview
 
-**Scan once, render many.** Both commands call `scan_workspace()` and receive the same
-[`ScanReport`](../src/scan/types.rs). Audit surfaces `issues`; update surfaces `planned`.
+Both commands use the same workspace scan and [`ScanReport`](../src/scan/types.rs).
+`audit` shows `issues`. `update` shows `planned` changes.
+The rich picker also requests a copy of each located source line during the scan.
+Moving the cursor does not read files or contact GitHub.
 
 ```
 repo root
@@ -228,6 +230,9 @@ When expanding a floating pin, compare the selected release with the release ide
 It rereads each file and makes sure that each target is still a `uses:` value in the same job.
 The line number, value, and trimmed comment must match the scan. Duplicate claims on a line fail.
 A dry run performs the same comparisons without writing any files.
+
+The rich picker uses `rewrite_uses_line` to preview a change against the scanned line.
+Apply uses the same function on the verified line from disk. It never writes the preview text directly.
 
 SHA mode writes `@<sha> # <version>`. Tag mode writes `@<tag>` and updates only a leading version in an existing comment.
 Replace the value and comment spans in the original line. Keep any note after the version, including its spacing.

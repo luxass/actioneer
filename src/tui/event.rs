@@ -6,26 +6,36 @@ use std::time::Duration;
 use crossterm::event::{self, Event as CxEvent, KeyEvent};
 
 use crate::cache::cache_dir;
-use crate::config::ActioneerConfig;
+use crate::config::{ActioneerConfig, TuiMode};
 use crate::github::GitHubClient;
-use crate::scan::{ScanError, ScanReport, scan_workspace};
+use crate::scan::{ScanError, ScanReport, SourceLines, scan_with_source_lines};
+
+pub(super) type PickerScan = (ScanReport, SourceLines);
 
 pub(super) enum Event {
     Tick,
     Key(KeyEvent),
     Resize,
-    ScanFinished(Result<ScanReport, ScanError>),
+    ScanFinished(Result<PickerScan, ScanError>),
 }
 
 pub(super) struct EventHandler {
-    scan: Option<JoinHandle<Result<ScanReport, ScanError>>>,
+    scan: Option<JoinHandle<Result<PickerScan, ScanError>>>,
 }
 
 impl EventHandler {
     pub(super) fn new(config: ActioneerConfig, workflow_paths: Vec<PathBuf>) -> Self {
         let scan = thread::spawn(move || {
             let client = GitHubClient::new(&config, cache_dir());
-            scan_workspace(Path::new("."), &workflow_paths, &config, &client)
+            let mut sources = SourceLines::new();
+            let report = scan_with_source_lines(
+                Path::new("."),
+                &workflow_paths,
+                &config,
+                &client,
+                (config.tui == TuiMode::Rich).then_some(&mut sources),
+            )?;
+            Ok((report, sources))
         });
         Self { scan: Some(scan) }
     }

@@ -1,8 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::config::ActioneerConfig;
+use crate::config::{ActioneerConfig, TuiMode};
 use crate::scan::{ApplyTarget, ScanError, ScanReport};
 
+use super::event::PickerScan;
 use super::selection::{WorkflowGroup, from_report};
 use super::view::{DisplayRow, ListView};
 
@@ -43,12 +44,12 @@ impl App {
         }
     }
 
-    pub(super) fn finish_scan(&mut self, result: Result<ScanReport, ScanError>) {
+    pub(super) fn finish_scan(&mut self, result: Result<PickerScan, ScanError>) {
         self.phase = match result {
-            Ok(report) => {
+            Ok((report, sources)) => {
                 self.unresolved = report.unresolved_references().count();
-                self.groups = from_report(&report, &self.config);
-                self.list_view = ListView::new(&self.groups);
+                self.groups = from_report(&report, sources);
+                self.list_view = ListView::new(&self.groups, self.config.tui != TuiMode::Compact);
                 ScanPhase::Ready(report)
             }
             Err(error) => ScanPhase::Failed(error),

@@ -25,6 +25,8 @@ cargo run -- version
 | Invocation | Behavior |
 |------------|----------|
 | `actioneer` or `actioneer update` | Scan the repository and open the update picker |
+| `actioneer --tui compact` | Select updates in a short list below the shell prompt |
+| `actioneer --tui rich` | Use the full screen and preview the focused YAML edit |
 | `actioneer audit` | Print audit issues; exit 1 when issues are found |
 | `actioneer update --mode plain` | Print the proposed update table |
 | `actioneer update --mode json` | Print proposed updates as JSON |
@@ -47,8 +49,12 @@ actioneer update --pin auto --dry-run
 actioneer update .github/actions/build/action.yml --apply
 ```
 
-In the terminal, press `↓` or `j` to move from a workflow heading to an update.
-Press `Space` to select it. Press `Enter` on an update to apply your selection immediately.
+At launch, Actioneer uses the full screen if the terminal has at least 80 columns and 18 rows.
+In smaller panes, it opens a compact list below the shell prompt.
+To set a default for the repository, add `tui = "compact"` or `tui = "rich"` to `.github/actioneer.toml`.
+
+The cursor starts on the first update. Use `↑` and `↓` or `k` and `j` to move.
+Press `Space` to select an update. Press `Enter` on an update to apply your selection immediately.
 Use `a` to select all, `n` to clear the selection, or `q` to quit without writing.
 See [Keyboard controls](docs/tui.md#interactive-selection) for navigation and resizing.
 
@@ -60,6 +66,7 @@ Global options can appear before or after a subcommand:
 - `--min-release-age 7d` rejects releases newer than the given duration.
 - `--offline` allows cache reads but performs no network requests.
 - `--no-cache` bypasses cache reads and writes.
+- `--tui auto|compact|rich` selects the interactive layout. The default is `auto`.
 - `--mode plain|json` disables the TUI and selects an output format.
 - `--apply` writes planned updates; `--dry-run` previews those writes.
 

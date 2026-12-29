@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/luxass/actioneer/compare/v0.3.0...v0.3.1) - 2026-12-29
+
+### 🐛 Bug Fixes
+
+- *(ci)* build the Apple Silicon release on a supported runner ([#53](https://github.com/luxass/actioneer/pull/53)) (by @luxass-devbox[bot])
+
+### Contributors
+
+* @luxass-devbox[bot]
+
 ## [0.3.0](https://github.com/luxass/actioneer/compare/v0.2.0...v0.3.0) - 2026-12-29
 
 ### 🐛 Bug Fixes

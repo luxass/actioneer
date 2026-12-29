@@ -512,7 +512,7 @@ mod tests {
             report.workflows[0].path.clone(),
             [
                 (10, before.to_owned()),
-                (11, "    - uses: actions/checkout@v4".into()),
+                (11, "    - { uses: actions/checkout@v4 }".into()),
             ]
             .into(),
         )]);
@@ -525,7 +525,10 @@ mod tests {
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Down);
         let moved = screen(&mut app, 120, 25);
-        let pinned = format!("+     - uses: actions/checkout@{} # v4.2.0", "b".repeat(40));
+        let pinned = format!(
+            "+     - {{ uses: actions/checkout@{} }} # v4.2.0",
+            "b".repeat(40)
+        );
         assert!(moved.contains(".github/workflows/ci.yml:11") && moved.contains(&pinned));
         assert!(!moved.contains("keep note"));
         assert!(moved.contains("1 selected"));

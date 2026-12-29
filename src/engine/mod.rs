@@ -29,6 +29,7 @@ mod uses_line;
 
 pub use parse::parse_workflow;
 pub(crate) use reference::{VersionLine, VersionPin, classify_tag};
+pub(crate) use uses_line::split_source_line;
 pub use uses_line::{
     QuoteStyle, UsesLine, join as join_uses_line, split as split_uses_line, uses_value_start,
 };
@@ -195,7 +196,7 @@ pub struct ActionReference {
     /// 1-based line number in the source file where the `uses:` key appears.
     ///
     /// Missing when the source scanner cannot unambiguously match this value
-    /// to a standalone `uses:` line. See `docs/engine.md` § "Line tracking".
+    /// to one editable `uses:` value on a line. See `docs/engine.md` § "Line tracking".
     pub line: Option<u32>,
 
     /// Trailing comment on the `uses:` line, if present.

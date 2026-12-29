@@ -857,12 +857,56 @@ fn shared_release_pages_and_explicit_paths_keep_a_large_apply_scoped() {
 }
 
 #[test]
-fn an_unlocatable_flow_mapping_cannot_redirect_a_write_into_a_script() {
+fn inline_uses_edits_preserve_the_mapping_and_ignore_identical_script_and_input_text() {
+    let source = |pin: &str, note: &str, suffix: &str| {
+        format!(
+            "jobs:
+  build:
+    steps:
+      - run: |
+          uses: org/tools@v4.1.0
+      - {{ name: '測試', uses: 'org/tools@{pin}', with: {{ uses: org/tools@v4.1.0 }} }}  # {note}keep note
+  lint:
+    steps: [{{ uses: org/tools/lint@{pin} }}]{suffix}
+  call: {{ uses: org/tools/.github/workflows/build.yml@{pin}, secrets: inherit }}{suffix}",
+        )
+        .replace('\n', "\r\n")
+    };
+    let yaml = source("v4.1.0", "", "");
+    let root = workspace(1, &yaml);
+    let path = root.path().join(".github/workflows/ci-000.yml");
+    let server = MockGitHub::serve(&[
+        (CURRENT, 200, OLD),
+        (TARGET, 200, NEW),
+        (RELEASES, 200, LIST),
+    ]);
+    let config = ActioneerConfig::default();
+    let report =
+        scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
+    assert_eq!(report.stats.planned, 3);
+    let preview = cli(&root, &["update", "--dry-run"], 0);
+    assert_eq!(fs::read_to_string(&path).unwrap(), yaml);
+    let result = cli(&root, &["update", "--apply"], 0);
+    assert_eq!(result["applied"], preview["applied"]);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        source(NEW_SHA, "v4.2.0 ", " # v4.2.0")
+    );
+    assert_eq!(cli(&root, &["update"], 0), serde_json::json!([]));
+
+    fs::write(&path, yaml).unwrap();
+    cli(&root, &["update", "--pin", "tag", "--apply"], 0);
+    assert_eq!(fs::read_to_string(path).unwrap(), source("v4.2.0", "", ""));
+}
+
+#[test]
+fn shared_anchors_and_multiple_inline_steps_cannot_redirect_a_write() {
     let yaml = concat!(
         "jobs:\n  build:\n    steps:\n",
         "      - run: |\n          uses: org/tools@v4.1.0\n",
-        "      - { uses: org/tools@v4.1.0 }\n",
+        "      - &shared\n        uses: org/tools@v4.1.0 # 測試\n      - *shared\n",
         "      - uses: org/tools/lint@v4.1.0\n",
+        "  test:\n    steps: [{ uses: org/tools@v4.1.0 }, { uses: org/tools/lint@v4.1.0 }]\n",
     );
     let root = workspace(1, yaml);
     let server = MockGitHub::serve(&[
@@ -874,12 +918,21 @@ fn an_unlocatable_flow_mapping_cannot_redirect_a_write_into_a_script() {
     let report =
         scan_workspace(root.path(), &[], &config, &client(&root, &server, &config)).unwrap();
     assert_eq!(report.stats.planned, 1);
-    let (located, reason) = report.unresolved_references().next().unwrap();
-    assert_eq!(located.reference.line, None);
-    assert!(reason.contains("source line"));
+    assert_eq!(report.unresolved_references().count(), 4);
+    for (located, reason) in report.unresolved_references() {
+        assert_eq!(located.reference.line, None);
+        assert!(reason.contains("source line"));
+    }
     let preview = cli(&root, &["update", "--dry-run"], 1);
     assert_eq!(preview["applied"].as_array().unwrap().len(), 1);
-    assert_eq!(preview["applied"][0]["line"], 7);
+    assert_eq!(preview["applied"][0]["line"], 9);
+    let result = Command::new(env!("CARGO_BIN_EXE_actioneer"))
+        .current_dir(root.path())
+        .env("ACTIONEER_CACHE", root.path().join("cache"))
+        .args(["update", "--offline", "--apply"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
     assert_eq!(
         fs::read_to_string(root.path().join(".github/workflows/ci-000.yml")).unwrap(),
         yaml

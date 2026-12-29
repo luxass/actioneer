@@ -281,6 +281,28 @@ fn apply_preserves_file_permissions() {
 }
 
 #[test]
+fn apply_refuses_an_inline_pin_moved_to_an_input_after_the_scan() {
+    let dir = TempDir::new().unwrap();
+    let path = Path::new("ci.yml");
+    let file = dir.path().join(path);
+    let scanned = "jobs:\n  test:\n    steps: [{ uses: org/tool@v4.1.0 }] # keep note\n";
+    let report = workflow_report(path, scanned, tag_bump());
+    for changed in [
+        scanned.replace(
+            "{ uses: org/tool@v4.1.0 }",
+            "{ uses: org/other@v4, with: { uses: org/tool@v4.1.0 } }",
+        ),
+        scanned.replace("keep note", "updated note"),
+    ] {
+        fs::write(&file, &changed).unwrap();
+        let result = apply_tags(dir.path(), &report, false);
+        assert_eq!(result.failures.len(), 1);
+        assert!(result.applied.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+    }
+}
+
+#[test]
 fn apply_leaves_existing_temp_files_alone() {
     let dir = TempDir::new().unwrap();
     let path = Path::new("ci.yml");

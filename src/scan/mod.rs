@@ -53,6 +53,8 @@ pub enum ScanError {
     },
     /// A GitHub operation required for a complete scan failed.
     GitHub(GitHubError),
+    /// An include pattern matched nothing in a repository-wide scan.
+    UnmatchedInclude(String),
 }
 
 #[derive(Debug)]
@@ -69,6 +71,9 @@ impl fmt::Display for ScanError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Parse { path, error } => write!(f, "{}: {error}", path.display()),
             Self::GitHub(e) => write!(f, "{e}"),
+            Self::UnmatchedInclude(pattern) => {
+                write!(f, "include pattern matches no reference: {pattern}")
+            }
         }
     }
 }
@@ -80,6 +85,7 @@ impl std::error::Error for ScanError {
             Self::Io(e) => Some(e),
             Self::Parse { error, .. } => Some(error),
             Self::GitHub(e) => Some(e),
+            Self::UnmatchedInclude(_) => None,
         }
     }
 }
@@ -131,11 +137,22 @@ pub fn scan_workspace(
     client: &GitHubClient,
 ) -> Result<ScanReport, ScanError> {
     let documents = load_documents(root, workflow_paths)?;
+    // An include that matches nothing in the whole repository is a mistake, such as a misspelled name.
+    if workflow_paths.is_empty()
+        && let Some(unused) = config.include.iter().find(|selector| {
+            let mut references = documents.values().flat_map(|d| &d.references);
+            !references.any(|reference| selector.matches(reference))
+        })
+    {
+        return Err(ScanError::UnmatchedInclude(unused.to_string()));
+    }
+    let found: usize = documents.values().map(|d| d.references.len()).sum();
     let mut workflows = Vec::with_capacity(documents.len());
     for (path, document) in documents {
         let references = document
             .references
             .into_iter()
+            .filter(|reference| config.selects_reference(reference))
             .map(|reference| ReferenceReport::unresolved(&path, reference))
             .collect();
         workflows.push(WorkflowReport {
@@ -153,6 +170,7 @@ pub fn scan_workspace(
     for row in workflows.iter().flat_map(|workflow| &workflow.references) {
         stats.record(row);
     }
+    stats.filtered = found - stats.references;
     Ok(ScanReport { workflows, stats })
 }
 
@@ -198,7 +216,6 @@ fn resolve_repositories(
             && !git_ref.is_empty()
         {
             let key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
-            // The first spelling is also the on-disk cache key on case-sensitive filesystems.
             let (_, _, rows) = groups
                 .entry(key)
                 .or_insert_with(|| (owner.clone(), repo.clone(), Vec::new()));

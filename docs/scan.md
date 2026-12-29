@@ -146,11 +146,35 @@ Only repository discovery follows local calls. For `./tools/setup`, look for `to
 Follow nested calls within the repository and visit each manifest once, even if calls form a cycle.
 A local call itself is not a remote update target. Explicit file and directory arguments never expand this way.
 
+### Action selectors
+
+`--include PATTERN` and `--exclude PATTERN` each take one pattern. Collect repeated flags from both sides of `audit` or `update`.
+Each flag replaces the corresponding string array in `.github/actioneer.toml` (`include` or `exclude`).
+If the command omits a flag, keep that list from the file.
+
+Match `owner/repo` against the repository and all its subpaths. Match `owner/repo/subpath` only against references with that subpath.
+For example, `org/ci/.github/workflows/*.yml` selects remote workflow files, not local `PATH` arguments.
+Owner and repository names ignore ASCII case. Subpaths are case sensitive. `*` matches zero or more characters within the owner, repository, or entire subpath.
+The match covers the full name without `@ref`. Compare subpaths by component, so `save/` and `./save` match the pattern `save`.
+
+Omit unused lists. Reject empty arrays, missing owners or repositories, and empty, `.` or `..` path components before scanning.
+Each component accepts ASCII letters, digits, `-`, `_`, `.`, and `*`. An owner cannot start with `.`.
+
+`scan_workspace` completes local action discovery before filtering references. Explicit paths still limit discovery and edits.
+With no includes, start with all references. Otherwise, keep only references that match at least one include.
+Then remove any reference that matches an exclusion. Local calls and Docker images never match a selector.
+
+Count all scanned files, but build report rows only for selected references. Filter before grouping repositories or resolving pins.
+A scan without `PATH` arguments returns `ScanError::UnmatchedInclude` if an include pattern matches no reference in the repository.
+Make this comparison before applying exclusions. A scan of explicit paths skips it, because a pattern can apply to other files.
+`ScanStats::filtered` counts the references left out. Plain audit and update output print it as `Filters skipped N reference(s).`
+Skipped references cause no lookups, findings, or edits. Audit, plans, the TUI, and bulk apply use the same filtered report.
+
 ## Shared types
 
 ### `ReferenceReport`
 
-One row per `uses:` reference:
+One row per selected `uses:` reference:
 
 | Field | Purpose |
 |-------|---------|

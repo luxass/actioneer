@@ -52,9 +52,13 @@ fn render_plain(report: &ScanReport) {
     }
 
     println!(
-        "Scanned {} workflow(s), {} reference(s), {} issue(s)\n",
+        "Scanned {} workflow(s), {} reference(s), {} issue(s)",
         report.stats.workflows, report.stats.references, report.stats.issues
     );
+    if report.stats.filtered > 0 {
+        println!("Filters skipped {} reference(s).", report.stats.filtered);
+    }
+    println!();
 
     for workflow in &report.workflows {
         let workflow_issues: usize = workflow.references.iter().map(|r| r.issues.len()).sum();

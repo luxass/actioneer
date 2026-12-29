@@ -103,6 +103,7 @@ before it builds a cache path or an API URL.
       index.json
 ```
 
+The client writes `<owner>` and `<repo>` in lowercase, because GitHub ignores letter case in these names.
 The client encodes `/` as `%2F` and `%` as `%25` in the filename.
 For example, `feature/foo` maps to `refs/heads/feature%2Ffoo.json`.
 An API request keeps the slash but encodes characters such as `%` and `#`. The client rejects

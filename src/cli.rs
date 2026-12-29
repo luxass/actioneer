@@ -12,6 +12,10 @@ pub struct WorkflowPathArgs {
     /// Workflow or action files and flat directories (default: workflows and composite actions)
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
+
+    /// Action selectors supplied after the subcommand.
+    #[command(flatten)]
+    pub selectors: SelectorArgs,
 }
 
 #[derive(Debug, Parser)]
@@ -31,7 +35,7 @@ pub struct Cli {
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 
-    /// Configuration overrides supplied on the command line.
+    /// Top-level options. Use [`Cli::config_args`] for all command-line overrides.
     #[command(flatten)]
     pub config: ConfigArgs,
 }
@@ -45,6 +49,20 @@ impl Cli {
             Some(Command::Version) => &[],
             None => &self.paths,
         }
+    }
+
+    /// Combine selectors on both sides of the subcommand before replacing TOML lists.
+    pub fn config_args(&self) -> ConfigArgs {
+        let mut args = self.config.clone();
+        let selectors = match &self.command {
+            Some(Command::Audit { workflow_paths } | Command::Update { workflow_paths }) => {
+                &workflow_paths.selectors
+            }
+            Some(Command::Version) | None => return args,
+        };
+        args.selectors.include.extend_from_slice(&selectors.include);
+        args.selectors.exclude.extend_from_slice(&selectors.exclude);
+        args
     }
 }
 
@@ -70,7 +88,7 @@ pub enum Command {
 /// CLI overrides for config-file settings.
 ///
 /// Any value provided here takes precedence over the loaded `actioneer.toml`.
-#[derive(Debug, Default, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct ConfigArgs {
     /// Pin by commit (sha), by tag (tag), or keep each reference’s style (auto)
     #[arg(long, global = true, value_name = "MODE")]
@@ -107,4 +125,21 @@ pub struct ConfigArgs {
     /// Preview file writes without modifying workflows (implies --apply)
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub dry_run: Option<bool>,
+
+    /// Patterns for remote actions and reusable workflows.
+    #[command(flatten)]
+    pub selectors: SelectorArgs,
+}
+
+/// Repeatable scan options. Clap's `global = true` keeps only the subcommand's
+/// values when the same flag occurs on both sides, so parse each side separately.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SelectorArgs {
+    /// Select owner/repo or owner/repo/subpath (repeatable, supports '*')
+    #[arg(long, value_name = "PATTERN")]
+    pub include: Vec<crate::config::ActionSelector>,
+
+    /// Exclude matching references even if included (repeatable, supports '*')
+    #[arg(long, value_name = "PATTERN")]
+    pub exclude: Vec<crate::config::ActionSelector>,
 }

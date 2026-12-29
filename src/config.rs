@@ -8,6 +8,9 @@ use std::{
 
 use serde::Deserialize;
 
+mod selector;
+pub use selector::ActionSelector;
+
 /// How to pin an action reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -236,12 +239,18 @@ pub struct ActioneerConfig {
     /// Whether apply results should be previewed without writing files.
     #[serde(default)]
     pub dry_run: bool,
+    /// Require a match from this list when it is nonempty.
+    #[serde(deserialize_with = "selector::deserialize_selectors")]
+    pub include: Vec<ActionSelector>,
+    /// Omit matching references even if an include pattern matches.
+    #[serde(deserialize_with = "selector::deserialize_selectors")]
+    pub exclude: Vec<ActionSelector>,
 }
 
 impl ActioneerConfig {
     /// Apply CLI overrides on top of this config.
     ///
-    /// Only fields present in `args` (i.e. `Some(...)`) override the current value.
+    /// Only supplied options replace their values. Each selector list overrides independently.
     pub fn apply_overrides(&mut self, args: &crate::cli::ConfigArgs) {
         if let Some(pin) = args.pin {
             self.pin = pin;
@@ -269,6 +278,12 @@ impl ActioneerConfig {
         }
         if let Some(dry_run) = args.dry_run {
             self.dry_run = dry_run;
+        }
+        if !args.selectors.include.is_empty() {
+            self.include.clone_from(&args.selectors.include);
+        }
+        if !args.selectors.exclude.is_empty() {
+            self.exclude.clone_from(&args.selectors.exclude);
         }
     }
 

@@ -1,0 +1,207 @@
+namespace actioneer
+
+// tests/discovery.rs
+priv fn discovery_files(root: str, paths: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in paths {
+        let file = std.path.join(root, path)
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+        std.sys.write_text(file, "")?
+    }
+}
+
+test "discovers_yml_and_yaml_under_github_workflows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/.github/workflows"
+        std.sys.Fs.make_dir_all(workflows)?
+        std.sys.write_text("$workflows/ci.yml", "name: CI\n")?
+        std.sys.write_text("$workflows/release.yaml", "name: Release\n")?
+        std.sys.write_text("$workflows/README.md", "nope\n")?
+        let found = resolve_workflow_paths(dir.path(), []).value()?
+        assert found.len() == 2
+        assert found[0].ends_with("ci.yml")
+        assert found[1].ends_with("release.yaml")
+    }
+}
+
+test "returns_empty_when_workflows_dir_missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        assert resolve_workflow_paths(dir.path(), []).value()?.is_empty()
+    }
+}
+
+test "ignores_subdirectories_in_default_workflows_dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/.github/workflows"
+        std.sys.Fs.make_dir_all("$workflows/nested")?
+        std.sys.write_text("$workflows/ci.yml", "name: CI\n")?
+        let found = resolve_workflow_paths(dir.path(), []).value()?
+        assert found.len() == 1
+    }
+}
+
+test "returns_empty_when_no_workflows_or_actions_exist" {
+    provide { std.sys.MemFs } {
+        discovery_files("", ["other.yml", ".github/actions/setup/config.yaml", "tools/action.yml"])?
+        assert discover([]).value()?.is_empty()
+    }
+}
+
+test "discovers_only_action_manifests_without_a_workflows_directory" {
+    provide { std.sys.MemFs } {
+        discovery_files("", [
+            "action.yaml", "other.yml", ".github/actions/action.yml", ".github/actions/team/build/action.yaml",
+            ".github/actions/team/build/config.yml", ".github/actions/team/actions.yaml", "tools/action.yml",
+        ])?
+        assert discover([]).value()? == [".github/actions/action.yml", ".github/actions/team/build/action.yaml", "action.yaml"]
+    }
+}
+
+test "default_discovery_sorts_manifests_with_flat_workflows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        discovery_files(dir.path(), [
+            "action.yml", ".github/workflows/ci.yml", ".github/workflows/nested/ignored.yml", ".github/actions/setup/action.yml",
+        ])?
+        let paths = resolve_workflow_paths(dir.path(), []).value()?
+        assert paths == [".github/actions/setup/action.yml", ".github/workflows/ci.yml", "action.yml"]
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "default_discovery_skips_symlinked_directories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        discovery_files(dir.path(), ["tools/action.yml", ".github/actions/setup/action.yml"])?
+        let github = "${dir.path()}/.github"
+        let tools = "${dir.path()}/tools"
+        std.sys.Fs.symlink(tools, "$github/actions/link")?
+        std.sys.Fs.symlink(tools, "$github/workflows")?
+        std.sys.Fs.symlink("$tools/action.yml", "${dir.path()}/action.yml")?
+        std.sys.Fs.symlink("$tools/action.yml", "$github/actions/action.yaml")?
+        assert resolve_workflow_paths(dir.path(), []).value()? == [".github/actions/setup/action.yml"]
+        std.sys.Fs.remove_tree("$github/actions")?
+        std.sys.Fs.symlink(tools, "$github/actions")?
+        assert resolve_workflow_paths(dir.path(), []).value()?.is_empty()
+        std.sys.Fs.remove_tree(github)?
+        discovery_files(tools, ["actions/tool/action.yml", "workflows/ci.yml"])?
+        std.sys.Fs.symlink(tools, github)?
+        assert resolve_workflow_paths(dir.path(), []).value()?.is_empty()
+    }
+}
+
+test "explicit_action_targets_stay_flat_scoped_and_deduplicated" {
+    provide { std.sys.MemFs } {
+        discovery_files("", ["action.yaml", ".github/actions/config.yml", ".github/actions/setup/action.yml", "tools/build/action.yaml"])?
+        let found = discover(["tools/build/action.yaml", ".github/actions", ".github/actions/config.yml"]).value()?
+        assert found == [".github/actions/config.yml", "tools/build/action.yaml"]
+    }
+}
+
+test "load_documents follows root-relative calls once and never expands explicit paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".github/workflows")?
+        std.sys.Fs.make_dir_all("tools/check")?
+        std.sys.Fs.make_dir_all("tools/nested")?
+        std.sys.Fs.symlink("tools/check", "alias")?
+        let ci = "jobs:\n  ci:\n    steps:\n      - uses: ./alias\n      - uses: ./tools/check\n      - uses: ./missing\n"
+        std.sys.write_text(".github/workflows/ci.yml", ci)?
+        let manifest = "runs:\n  using: composite\n  steps:\n    - uses: ./tools/nested\n"
+        std.sys.write_text("tools/check/action.yml", manifest)?
+        std.sys.write_text("tools/check/action.yaml", "invalid: [")?
+        std.sys.write_text("tools/nested/action.yaml", manifest.replace("./tools/nested", "./alias"))?
+        let documents = load_documents([]).value()?
+        assert documents.len() == 3
+        assert documents.contains(".github/workflows/ci.yml")
+        assert documents.contains("tools/check/action.yml")
+        assert documents.contains("tools/nested/action.yaml")
+        let explicit = load_documents([".github/workflows"]).value()?
+        assert explicit.keys() == [".github/workflows/ci.yml"]
+        let single = load_documents(["tools/check/action.yml"]).value()?
+        assert single.keys() == ["tools/check/action.yml"]
+        std.sys.write_text("tools/nested/action.yaml", "invalid: [")?
+        assert load_documents([]).error()?.starts_with("tools/nested/action.yaml: YAML parse error")
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "local action resolution rejects paths outside the canonical workspace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        discovery_files(dir.path(), ["repo/tools/action.yaml", "repo-other/action.yml"])?
+        let root = std.sys.Fs.resolve("${dir.path()}/repo")?
+        std.sys.Fs.symlink("tools", "$root/alias")?
+        std.sys.Fs.symlink("../repo-other", "$root/external")?
+        assert local_action_manifest(root, "./alias").value()? == .Some("tools/action.yaml")
+        for call in ["tools", "../repo-other", "./../repo-other", "./external", "./missing"] {
+            assert local_action_manifest(root, call).value()?.is_none()
+        }
+        std.sys.Fs.symlink("../../repo-other/action.yml", "$root/tools/action.yml")?
+        assert local_action_manifest(root, "./tools").value()?.is_none()
+    }
+}
+
+test "resolve_single_workflow_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/testdata/workflows"
+        std.sys.Fs.make_dir_all(workflows)?
+        std.sys.write_text("$workflows/ci.yml", "name: CI\n")?
+        let found = resolve_workflow_paths(dir.path(), ["$workflows/ci.yml"]).value()?
+        assert found == ["testdata/workflows/ci.yml"]
+    }
+}
+
+test "resolve_flat_workflow_directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let workflows = "${dir.path()}/testdata/workflows"
+        std.sys.Fs.make_dir_all(workflows)?
+        std.sys.write_text("$workflows/a.yml", "name: A\n")?
+        std.sys.write_text("$workflows/b.yaml", "name: B\n")?
+        std.sys.Fs.make_dir_all("$workflows/nested")?
+        std.sys.write_text("$workflows/nested/c.yml", "name: C\n")?
+        let found = resolve_workflow_paths(dir.path(), ["testdata/workflows"]).value()?
+        assert found.len() == 2
+        assert found[0] == "testdata/workflows/a.yml"
+        assert found[1] == "testdata/workflows/b.yaml"
+    }
+}
+
+test "resolve_empty_directory_returns_no_files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        std.sys.Fs.make_dir_all("${dir.path()}/empty")?
+        assert resolve_workflow_paths(dir.path(), ["empty"]).value()?.is_empty()
+    }
+}
+
+test "resolve_rejects_non_yaml_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        std.sys.write_text("${dir.path()}/readme.md", "nope\n")?
+        let err = resolve_workflow_paths(dir.path(), ["readme.md"]).error()?
+        assert err == "not a workflow file (expected .yml or .yaml): readme.md"
+    }
+}
+
+test "resolve_rejects_missing_path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("actioneer")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let err = resolve_workflow_paths(dir.path(), ["missing.yml"]).error()?
+        assert err == "workflow path not found: missing.yml"
+    }
+}

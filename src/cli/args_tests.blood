@@ -1,0 +1,41 @@
+namespace actioneer
+
+// tests/cli_paths.rs. Blood's argument vector excludes the executable name.
+test "parses_positional_workflow_path" {
+    let cli = cli_parse_args(["testdata/workflows/advanced.yml"]).value()?
+    assert cli.paths == ["testdata/workflows/advanced.yml"]
+    assert cli.command.is_empty()
+}
+
+test "parses_subcommand_with_workflow_path" {
+    let cli = cli_parse_args(["audit", "testdata/workflows"]).value()?
+    assert cli.paths == ["testdata/workflows"]
+    assert cli.command == "audit"
+}
+
+test "parses_global_flags_before_path" {
+    let cli = cli_parse_args(["--pin", "sha", "testdata/workflows/advanced.yml"]).value()?
+    let cfg = Config { pin: .Tag }
+    cli_apply_overrides(mut cfg, cli.overrides).value()?
+    assert cfg.pin == .Sha
+    assert cli.paths == ["testdata/workflows/advanced.yml"]
+}
+
+test "boolean_flags_do_not_consume_a_workflow_path_or_subcommand" {
+    for flag in ["--offline", "--no-cache", "--skip-branches", "--dry-run", "--apply"] {
+        for path in ["ci.yml", "false", "true"] {
+            let cli = cli_parse_args([flag.clone(), path.clone()]).value()?
+            assert cli.paths == [path.clone()]
+        }
+    }
+    provide { std.sys.MemFs } {
+        let audit = parse_cli(["--offline", "--mode", "json", "audit", "ci.yml"]).value()?
+        assert audit.command == "audit" && audit.paths == ["ci.yml"] && audit.config.offline
+        let update = parse_cli(["update", "--skip-branches=false", "ci.yml"]).value()?
+        assert !update.config.skip_branches && update.paths == ["ci.yml"]
+    }
+}
+
+test "default_has_no_paths" {
+    assert cli_parse_args([]).value()?.paths.is_empty()
+}

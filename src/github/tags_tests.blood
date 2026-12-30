@@ -1,0 +1,170 @@
+namespace actioneer
+
+// tests/github.rs: the repository tag index is separate from individual Git refs.
+priv const GITHUB_FIRST_TAGS_PAGE: str = "/repos/o/r/tags?per_page=100&page=1"
+priv const GITHUB_SECOND_TAGS_PAGE: str = "/repos/o/r/tags?per_page=100&page=2"
+priv const GITHUB_TAGS_PAGE: str = """
+    [
+        {"name":"v2", "commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+        {"name":"main", "commit":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+    ]
+    """
+
+priv fn github_full_tag_page() -> str {
+    let items: Vec<str> = []
+    for n in 1..=100 {
+        let sha = std.text.fmt_hex_u64(n, 40)
+        items.push("{\"name\":\"v1.0.$n\",\"commit\":{\"sha\":\"$sha\"}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+test "list_tags_caches_pages_together_for_offline_tag_resolution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: GITHUB_FIRST_TAGS_PAGE, body: github_full_tag_page() },
+            MockRoute { path: GITHUB_SECOND_TAGS_PAGE, body: GITHUB_TAGS_PAGE },
+        ]
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github(routes) { url =>
+                let online = Config { github_api: .Some(url.clone()) }
+                let offline = Config { github_api: .Some(url.clone()), offline: true }
+                let tags = github_list_tags(online, "o", "r")?
+                assert tags.len() == 102
+                assert tags.get("v1.0.100")? == std.text.fmt_hex_u64(100, 40)
+                assert tags.get("v2")? == std.text.repeat("a", 40)
+                assert tags.get("main")? == std.text.repeat("b", 40)
+                assert github_list_tags(online, "o", "r")? == tags
+                assert github_list_tags(offline, "o", "r")? == tags
+                let pin = github_resolve_ref(offline, "o", "r", "v2")?
+                assert pin.sha == tags.get("v2")?
+                assert pin.ref_kind == .Tag && pin.published_at.is_none()
+                for name in ["v3", "main"] {
+                    let missing = try github_resolve_ref(offline, "o", "r", name)
+                    assert missing.err().get()?.kind == .Offline
+                }
+            }?
+        }
+        assert std.sys.Fs.stat(dir.join("github/o/r/tags/index.json")?)?.kind == .File
+        assert !std.sys.Fs.exists(dir.join("github/o/r/refs")?)?
+    }
+}
+
+test "individual_tag_lookup_takes_precedence_over_the_tag_index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: GITHUB_FIRST_TAGS_PAGE, body: GITHUB_TAGS_PAGE },
+            MockRoute { path: "/repos/o/r/git/ref/tags/v2", body: github_fixture("git_ref_tag_lightweight.json")? },
+        ]
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github(routes) { url =>
+                let online = Config { github_api: .Some(url.clone()) }
+                let tags = github_list_tags(online, "o", "r")?
+                let indexed = github_resolve_ref_with_tags(online, "o", "r", "v2", tags)?
+                assert indexed.sha == tags.get("v2")?
+                assert indexed.ref_kind == .Tag && indexed.published_at.is_none()
+                let pin = github_resolve_ref(online, "o", "r", "v2")?
+                assert pin.sha != tags.get("v2")?
+                assert github_resolve_ref_with_tags(online, "o", "r", "v2", tags)? == pin
+                assert github_resolve_ref(Config { offline: true }, "o", "r", "v2")? == pin
+            }?
+        }
+    }
+}
+
+test "failed_tag_refresh_preserves_the_expired_index_for_offline_use" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("github/o/r/tags/index.json")?
+        std.sys.Fs.make_dir_all(dir.join("github/o/r/tags")?)?
+        let old = r#"{"tags":{"v1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"fetched_at":1}"#
+        std.sys.write_text(path, old)?
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: GITHUB_FIRST_TAGS_PAGE, body: github_full_tag_page() },
+            MockRoute { path: GITHUB_SECOND_TAGS_PAGE, status: 429, body: "rate limited" },
+        ]
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github(routes) { url =>
+                let result = try github_list_tags(Config { github_api: .Some(url.clone()) }, "o", "r")
+                assert result.err().get()?.kind == .RateLimited
+            }?
+            let pin = github_resolve_ref(Config { offline: true }, "o", "r", "v1")?
+            assert pin.sha == std.text.repeat("a", 40)
+        }
+        assert std.sys.Fs.read_text(path)? == old
+    }
+}
+
+test "list_tags_rejects_invalid_network_and_cached_shas" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad = r#"[{"name":"v1","commit":{"sha":"abc1234"}}]"#
+        let path = dir.join("github/o/r/tags/index.json")?
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github([MockRoute { path: GITHUB_FIRST_TAGS_PAGE, body: bad }]) { url =>
+                let result = try github_list_tags(Config { github_api: .Some(url.clone()) }, "o", "r")
+                assert result.err().get()?.kind == .Invalid
+            }?
+            assert !std.sys.Fs.exists(path)?
+            std.sys.Fs.make_dir_all(dir.join("github/o/r/tags")?)?
+            std.sys.write_text(path, r#"{"tags":{"v1":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"},"fetched_at":1}"#)?
+            let offline = Config { offline: true }
+            let index = try github_list_tags(offline, "o", "r")
+            assert index.err().get()?.kind == .Invalid
+            let pin = try github_resolve_ref(offline, "o", "r", "v1")
+            assert pin.err().get()?.kind == .Invalid
+        }
+    }
+}
+
+test "list_tags_stops_after_ten_full_pages_and_respects_no_cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("github/o/r/tags/index.json")?
+        std.sys.Fs.make_dir_all(dir.join("github/o/r/tags")?)?
+        std.sys.write_text(path, "unreadable JSON")?
+        let page = github_full_tag_page()
+        let routes: Vec<MockRoute> = []
+        for n in 1..=10 {
+            routes.push(MockRoute { path: "/repos/o/r/tags?per_page=100&page=$n", body: page.clone() })
+        }
+        provide { std.sys.Env.Overlay(github_fixture_env(dir.path())?) } {
+            with_mock_github(routes) { url =>
+                let config = Config { no_cache: true, github_api: .Some(url.clone()) }
+                let tags = github_list_tags(config, "o", "r")?
+                assert tags.len() == 100
+            }?
+        }
+        assert std.sys.Fs.read_text(path)? == "unreadable JSON"
+    }
+}
+
+test "GitHub preloaded tags never replace branch or short SHA lookups and misses use individual refs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/repos/o/r/git/ref/heads/main", body: github_fixture("git_ref_branch_main.json")? },
+            MockRoute { path: "/repos/o/r/commits/a81bbbf", body: r#"{"sha":"a81bbbf8298c0fa03ea29cdc473d45769f953675"}"# },
+            MockRoute { path: "/repos/o/r/git/ref/tags/v3", body: github_fixture("git_ref_tag_lightweight.json")? },
+        ]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("GITHUB_TOKEN", "not a real token")
+            with_mock_github(routes) { url =>
+                let config = Config { no_cache: true, github_api: .Some(url.clone()) }
+                let tags: Map<str, str> = Map.new()
+                for name in ["main", "a81bbbf", "v2"] { tags.insert(name.clone(), std.text.repeat("a", 40)) }
+                assert github_resolve_ref_with_tags(config, "o", "r", "main", tags)?.ref_kind == .Branch
+                assert github_resolve_ref_with_tags(config, "o", "r", "a81bbbf", tags)?.ref_kind == .Sha
+                assert github_resolve_ref_with_tags(config, "o", "r", "v2", tags)?.sha == tags.get("v2")?
+                let missing = github_resolve_ref_with_tags(config, "o", "r", "v3", tags)?
+                assert missing.sha == "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+            }?
+        }
+    }
+}

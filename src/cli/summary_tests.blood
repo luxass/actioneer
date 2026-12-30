@@ -1,0 +1,12 @@
+namespace actioneer
+
+// src/ansi.rs
+test "disabled_passthrough" {
+    assert style_summary(false, .Workflow, "ci.yml") == "ci.yml"
+    assert style_summary(false, .To, "v4") == "v4"
+}
+
+test "enabled_wraps_codes" {
+    assert style_summary(true, .To, "v4") == "\x1b[32mv4\x1b[0m"
+    assert style_summary(true, .From, "v3") == "\x1b[90mv3\x1b[0m"
+}

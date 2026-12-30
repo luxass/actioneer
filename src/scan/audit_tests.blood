@@ -1,0 +1,141 @@
+namespace actioneer
+
+// src/scan/audit.rs and src/scan/plan.rs share the same two releases as
+// releases_checkout.json. Seed the current resolution as in the Rust unit tests.
+priv fn checkout_reference(kind: PinKind, pin: str, comment: Option<str>) -> ActionReference {
+    ActionReference {
+        raw: "actions/checkout@$pin", kind: .Action, pin_kind: kind,
+        owner: .Some("actions"), repo: .Some("checkout"), git_ref: .Some(pin.clone()),
+        job_id: "build", step_index: .Some(0), line: .Some(10), line_comment: comment.clone()
+    }
+}
+
+priv fn checkout_source(reference: ActionReference, sha: str) -> ScanRepo {
+    let source = ScanRepo { owner: "actions", repo: "checkout" }
+    source.resolved.insert(reference.git_ref.clone() ?? "", ResolvedRef {
+        sha: sha.clone(), ref_kind: .Tag, published_at: .Some("2020-01-01T00:00:00Z")
+    })
+    source
+}
+
+priv fn audit_checkout(reference: ActionReference, releases: Vec<Release>, config: Config, comment_sha: Option<str>) -> Assessment fails { GithubError } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let source = checkout_source(reference, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        if comment_sha is .Some(sha) {
+            source.resolved.insert("v4.2.0", ResolvedRef { sha: sha.clone(), ref_kind: .Tag })
+        }
+        scan_reference(config, reference, releases, mut source)?
+    }
+}
+
+test "branch_pin_is_mutable" {
+    let reference = checkout_reference(.Branch, "main", .None)
+    let report = audit_checkout(reference, [], Config {}, .None)?
+    assert report.issues.contains(.MutableBranch)
+}
+
+test "major_only_tag_is_floating" {
+    let reference = checkout_reference(.Tag, "v4", .None)
+    let report = audit_checkout(reference, [], Config {}, .None)?
+    assert report.issues.contains(.FloatingMajorPin { pin: "v4" })
+}
+
+test "sha_comment_matching_release_has_no_mismatch" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let reference = checkout_reference(.FullSha, sha, .Some("v4.2.0"))
+    let report = audit_checkout(reference, releases, Config {}, .Some(sha))?
+    assert report.issues.is_empty()
+}
+
+test "sha_major_only_comment_has_unverifiable_provenance" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    let reference = checkout_reference(.FullSha, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .Some("v4"))
+    let report = audit_checkout(reference, releases, Config {}, .None)?
+    assert report.issues.contains(.ShaProvenanceUnverifiable { sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })
+}
+
+test "sha_comment_mismatch_carries_expected_sha" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    let reference = checkout_reference(.FullSha, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .Some("v4.2.0"))
+    let report = audit_checkout(reference, releases, Config {}, .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))?
+    assert report.issues.contains(.ShaCommentMismatch { comment: "v4.2.0", expected_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })
+}
+
+test "update_blocked_by_config_when_patch_level_blocks_minor" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    let reference = checkout_reference(.Tag, "v4.1.0", .None)
+    let report = audit_checkout(reference, releases, Config { update: .Patch }, .None)?
+    assert report.issues.contains(.UpdateBlockedByConfig { current_version: "v4.1.0", available_version: "v4.2.0", update_level: .Patch })
+}
+
+test "sha_mode_flags_tag_pin" {
+    let reference = checkout_reference(.Tag, "v4", .None)
+    let report = audit_checkout(reference, [], Config { pin: .Sha }, .None)?
+    assert report.issues.contains(.NotShaPinned)
+}
+
+test "latest_on_major_skips_a_young_newer_release" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    releases[1].published_at = "9999-06-01T00:00:00Z"
+    let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
+    let candidates = catalog_at(releases, now, scan_min_age(.Some(CliDuration { amount: 7, unit: "d" })))
+    assert latest_on_line(candidates.stable, VersionLine { major: 4 }) == .Some("v4.1.0")
+}
+
+test "latest_on_major_returns_none_when_all_releases_are_too_young" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    releases[0].published_at = "9998-06-01T00:00:00Z"
+    releases[1].published_at = "9999-06-01T00:00:00Z"
+    let now = std.time.parse_rfc3339("2024-01-01T00:00:00Z")?
+    let candidates = catalog_at(releases, now, scan_min_age(.Some(CliDuration { amount: 7, unit: "d" })))
+    assert latest_on_line(candidates.stable, VersionLine { major: 4 }).is_none()
+}
+
+priv fn plan_checkout_major(releases: Vec<Release>) -> Option<Plan> fails { GithubError } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/cache")
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        seed_scan_tag("actions/checkout", "v4.2.0", sha)?
+        let config = Config { pin: .Tag, update: .Minor, offline: true }
+        let reference = checkout_reference(.Tag, "v4", .None)
+        let source = checkout_source(reference, sha)
+        scan_reference(config, reference, releases, mut source)?.planned
+    }
+}
+
+test "major_only_plans_to_latest_on_line" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    let planned = plan_checkout_major(releases)?.get()?
+    assert planned.from_version == .Some("v4")
+    assert planned.to_ref == "v4.2.0"
+}
+
+test "major_only_same_sha_still_plans_normalization" {
+    let releases = provide { std.sys.Host } { checkout_releases()? }
+    assert plan_checkout_major(releases)?.is_some()
+}
+
+test "mismatch_remediation_respects_release_safety_filters" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Test } {
+        // Keep the current pin old enough so only the candidate filters apply.
+        std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+        std.sys.Env.Test.set("ACTIONEER_CACHE", "/cache")
+        seed_scan_tag("actions/checkout", "v4.2.0", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        let config = Config { offline: true, min_release_age: .Some(CliDuration { amount: 1, unit: "d" }) }
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let reference = checkout_reference(.FullSha, sha, .Some("v4.2.0"))
+        reference.raw = "actions/checkout@$sha # v4.2.0"
+        let source = ScanRepo { owner: "actions", repo: "checkout" }
+        source.resolved.insert(sha.clone(), ResolvedRef { sha: sha.clone(), ref_kind: .Sha, published_at: .Some("2020-01-01T00:00:00Z") })
+        for release in [
+            Release { tag_name: "v4.2.0", published_at: "2999-01-01T00:00:00Z", prerelease: false },
+            Release { tag_name: "v4.2.0", published_at: "2020-01-01T00:00:00Z", prerelease: true }
+        ] {
+            let report = scan_reference(config, reference, [release.clone()], mut source)?
+            assert report.issues.contains(.ShaCommentMismatch { comment: "v4.2.0", expected_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })
+            assert !report.blocked
+            assert report.planned.is_none()
+        }
+    }
+}

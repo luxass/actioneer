@@ -1,0 +1,188 @@
+namespace actioneer
+
+// Exercise the scan pipeline with an already loaded release list.
+priv fn scan_reference(config: Config, reference: ActionReference, releases: Vec<Release>, mut source: ScanRepo) -> Assessment
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { GithubError } {
+    let catalog = release_catalog(releases, config.min_release_age)
+    assess_cached(config, reference, mut source, mut catalog)?
+}
+
+priv fn scan_test_reference(kind: PinKind, pin: str, comment: Option<str>) -> ActionReference {
+    ActionReference {
+        raw: "acme/build@$pin"
+        kind: .Action
+        pin_kind: kind
+        owner: .Some("acme")
+        repo: .Some("build")
+        git_ref: .Some(pin.clone())
+        job_id: "ci"
+        line: .Some(4)
+        line_comment: comment.clone()
+    }
+}
+
+priv fn scan_test_repo() -> ScanRepo {
+    let source = ScanRepo { owner: "acme", repo: "build" }
+    for tag in ["v4.0.0", "v4.0.1", "v4.2.0", "v5.0.0"] {
+        source.resolved.insert(tag.clone(), ResolvedRef { sha: "sha-$tag", ref_kind: .Tag })
+    }
+    source.resolved.insert("v4", ResolvedRef { sha: "sha-v4.0.0", ref_kind: .Tag })
+    source.resolved.insert("abc1234", ResolvedRef { sha: "wrong", ref_kind: .Sha })
+    source.resolved.insert("main", ResolvedRef { sha: "head", ref_kind: .Branch })
+    source
+}
+
+priv fn scan_test_releases() -> Vec<Release> {
+    let releases: Vec<Release> = []
+    for tag in ["v4.0.1", "v5.0.0", "v4.0.0", "v4.2.0", "v4.3.0-beta", "v4.4"] {
+        releases.push(Release { tag_name: tag.clone(), published_at: "2020-01-01T00:00:00Z", prerelease: false })
+    }
+    releases.push(Release { tag_name: "v4.9.0", published_at: "2021-01-01T00:00:00Z", prerelease: true })
+    releases
+}
+
+test "scan exact versions by level and preserve Rust issue order" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.Tag, "v4.0.0", .Some("v4.1.0 old \"tag\""))
+        let releases = scan_test_releases()
+        let report = scan_reference(Config {}, reference, releases, mut source)?
+        assert std.json.encode(report.comment_match) == r#"{"Mismatch":{"comment":"v4.1.0 old \"tag\"","expected":"v4.0.0"}}"#
+        assert report.issues.len() == 2
+        assert std.json.encode(report.issues[0]) == r#"{"kind":"not-sha-pinned"}"#
+        assert std.json.encode(report.issues[1]) == r#"{"kind":"comment-mismatch","comment":"v4.1.0 old \"tag\"","expected":"v4.0.0"}"#
+        assert report.current.published_at == .Some("2020-01-01T00:00:00Z")
+        assert report.planned.is_some()
+        if report.planned is .Some(plan) {
+            assert plan.reason == .SemverBump { level: .Minor }
+            assert plan.from_version == .Some("v4.0.0")
+            assert plan.to_comment == .Some("v4.2.0")
+            assert plan.to_ref == "sha-v4.2.0"
+        }
+        let major = scan_reference(Config { pin: .Tag, update: .Major }, reference, releases, mut source)?
+        assert major.planned.is_some()
+        if major.planned is .Some(plan) {
+            assert plan.to_ref == "v5.0.0"
+            assert plan.to_comment.is_none()
+            assert plan.to_sha == "sha-v5.0.0"
+        }
+    }
+}
+
+test "scan floating major infers version before selecting patches" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.Tag, "v4", .Some("v4"))
+        let releases = scan_test_releases()
+        let report = scan_reference(Config { update: .Patch }, reference, releases, mut source)?
+        assert std.json.encode(report.issues[1]) == r#"{"kind":"floating-major-pin","pin":"v4"}"#
+        assert report.planned.is_some()
+        if report.planned is .Some(plan) { assert plan.to_comment == .Some("v4.0.1") }
+        source.resolved.insert("v4", ResolvedRef { sha: "sha-v4.2.0", ref_kind: .Tag })
+        let latest = scan_reference(Config { update: .Major }, reference, releases, mut source)?
+        assert latest.planned.is_some()
+        if latest.planned is .Some(plan) { assert plan.to_comment == .Some("v4.2.0") }
+    }
+}
+
+test "scan config restriction is distinct from a blocking finding" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.Tag, "v4.0.1", .None)
+        let report = scan_reference(Config { update: .Patch, pin: .Tag }, reference, scan_test_releases(), mut source)?
+        assert report.config_blocked && !report.blocked && report.planned.is_none()
+        assert std.json.encode(report.issues[0]) == r#"{"kind":"update-blocked-by-config","current_version":"v4.0.1","available_version":"v5.0.0","update_level":"patch"}"#
+    }
+}
+
+test "scan provenance repairs the commented release before any bump" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.ShortSha, "abc1234", .Some("v4.0.0"))
+        let report = scan_reference(Config {}, reference, scan_test_releases(), mut source)?
+        assert std.json.encode(report.comment_match) == "\"Match\""
+        assert std.json.encode(report.issues[0]) == r#"{"kind":"short-sha"}"#
+        assert std.json.encode(report.issues[2]) == r#"{"kind":"sha-comment-mismatch","comment":"v4.0.0","expected_sha":"sha-v4.0.0"}"#
+        assert report.planned.is_some()
+        if report.planned is .Some(plan) {
+            assert plan.to_sha == "sha-v4.0.0"
+            assert plan.reason == .RePinSha
+        }
+        reference.line_comment = .Some("v4.0.0-beta")
+        let unknown = scan_reference(Config {}, reference, [], mut source)?
+        assert std.json.encode(unknown.comment_match) == "\"Match\""
+        assert std.json.encode(unknown.issues[2]) == r#"{"kind":"sha-provenance-unverifiable","sha":"wrong"}"#
+        assert unknown.planned.is_none()
+    }
+}
+
+test "scan release age boundary, invalid dates and future releases" {
+    let now = std.time.parse_rfc3339("2024-06-02T00:00:00Z")?
+    assert scan_old_enough("2024-06-01T01:00:00+01:00", now, scan_min_age(.Some(CliDuration { amount: 1, unit: "d" }))) == .Some(true)
+    assert scan_old_enough("2024-06-01T00:00:00.001Z", now, scan_min_age(.Some(CliDuration { amount: 24, unit: "h" }))) == .Some(false)
+    assert scan_old_enough("unknown", now, scan_min_age(.Some(CliDuration { amount: 10, unit: "m" }))).is_none()
+    assert scan_old_enough("9999-06-01T00:00:00Z", now, scan_min_age(.Some(CliDuration { amount: 0, unit: "m" }))) == .Some(false)
+    assert scan_old_enough("2999-02-29T00:00:00Z", now, scan_min_age(.Some(CliDuration { amount: 1, unit: "d" }))).is_none()
+    provide { std.sys.Host } {
+        let releases = scan_test_releases()
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.Tag, "v4.0.0", .None)
+        releases[3].published_at = "2099-01-01T00:00:00Z"
+        let config = Config { min_release_age: .Some(CliDuration { amount: 1, unit: "d" }), pin: .Tag }
+        let report = scan_reference(config, reference, releases, mut source)?
+        assert report.planned.is_some()
+        if report.planned is .Some(plan) { assert plan.to_ref == "v4.0.1" }
+        releases[2].published_at = "2099-01-01T00:00:00Z"
+        let young = scan_reference(config, reference, releases, mut source)?
+        assert young.blocked && young.planned.is_none()
+        assert std.json.encode(young.issues[0]) == r#"{"kind":"release-too-young","min_age":"1d","published_at":"2099-01-01T00:00:00Z"}"#
+    }
+}
+
+test "scan skipped branches, reusable workflows and missing refs" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let reference = scan_test_reference(.Branch, "main", .None)
+        let config = Config { skip_branches: true }
+        let report = scan_reference(config, reference, [], mut source)?
+        assert report.blocked && report.planned.is_none()
+        assert std.json.encode(report.issues[0]) == r#"{"kind":"skipped-branch"}"#
+        reference.kind = .ReusableWorkflow
+        let workflow = scan_reference(config, reference, [], mut source)?
+        assert workflow.blocked && workflow.issues.len() == 2
+        reference.kind = .Action
+        reference.git_ref = .None
+        let failed = scan_reference(Config {}, reference, [], mut source)?
+        assert failed.blocked
+        assert std.json.encode(failed.issues[2]) == r#"{"kind":"resolution-failed","message":"missing repository or ref in uses: value"}"#
+    }
+}
+
+test "scan verifies full SHA provenance independently of comment syntax" {
+    provide { std.sys.Host } {
+        let source = scan_test_repo()
+        let pin = "0123456789abcdef0123456789abcdef01234567"
+        source.resolved.insert(pin.clone(), ResolvedRef { sha: pin.clone(), ref_kind: .Sha })
+        source.resolved.insert("v4.0.0", ResolvedRef { sha: pin.clone(), ref_kind: .Tag })
+        let reference = scan_test_reference(.FullSha, pin, .Some("release $pin"))
+        let unverified = scan_reference(Config {}, reference, [], mut source)?
+        assert std.json.encode(unverified.comment_match) == "\"Match\""
+        assert unverified.issues.len() == 1
+        reference.line_comment = .Some("v4.0.0")
+        let verified = scan_reference(Config {}, reference, scan_test_releases(), mut source)?
+        assert verified.issues.is_empty()
+        assert verified.planned.is_some()
+        if verified.planned is .Some(plan) { assert plan.to_comment == .Some("v4.2.0") }
+        let error = scan_lookup_error("test", GithubError { kind: .Http, message: "private response" })?
+        assert error.message == "test: GitHub API request failed"
+    }
+}
+
+test "scan secondary references and local workflows" {
+    let reference = ActionReference { raw: "./build", kind: .LocalAction, pin_kind: .Unpinned, job_id: "ci" }
+    let local = assess_pin(Config {}, reference, written_pin(reference))
+    assert std.json.encode(local.issues) == r#"[{"kind":"secondary-reference","reference_kind":"local"}]"#
+    assert std.json.encode(local.comment_match) == "\"NoComment\""
+    reference.kind = .ReusableWorkflow
+    assert assess_pin(Config {}, reference, written_pin(reference)).issues.is_empty()
+}

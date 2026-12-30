@@ -1,0 +1,193 @@
+namespace actioneer
+
+priv const FLEET_OLD_SHA: str = "a81bbbf8298c0fa03ea29cdc473d45769f953675"
+priv const FLEET_TAGS: str = "/repos/org/tools/tags?per_page=100&page=1"
+
+priv fn fleet_tag_routes(pin: str, tags: Vec<(str, str)>) -> Vec<MockRoute> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows: Vec<str> = []
+    for (name, sha) in tags {
+        rows.push("{\"name\":${std.json.encode(name)},\"commit\":{\"sha\":${std.json.encode(sha)}}}")
+    }
+    [
+        MockRoute { path: "/repos/org/tools/git/ref/tags/$pin", body: github_fixture("git_ref_tag_lightweight.json")? },
+        MockRoute { path: FLEET_LIST, body: "[]" },
+        MockRoute { path: FLEET_TAGS, body: "[${std.text.join(rows, ",")}]" },
+    ]
+}
+
+test "mixed_styles_preserve_notes_and_spacing_through_a_second_scan" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        let source = "jobs:\r\n  build:\r\n    steps:\r\n      - uses: 'org/tools@v4.1.0'    # keep this note\r\n      - uses: org/tools@$FLEET_OLD_SHA  #  v4.1.0   keep 🚀  \r\n      - uses: org/tools@v4.1.0 # v4.1.0 (build only)\r\n      - uses: org/tools@v4"
+        let dir = fleet_workspace(1, source)?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file = dir.join(FLEET_FIRST)?
+        let routes = fleet_tag_routes("v4.1.0", [("v4.2.0", FLEET_NEW_SHA), ("v4", FLEET_NEW_SHA), ("v4.1.0", FLEET_OLD_SHA), ("v4.3.0-rc.1", FLEET_OLD_SHA)])?
+        let scan = fleet_scan(root, routes, Config {})?.value()?
+        assert scan.rows.len() == 4
+        assert fleet_cli(root, ["update", "--apply"], 0)?.get("applied")?.len() == 4
+        let expected = "jobs:\r\n  build:\r\n    steps:\r\n      - uses: 'org/tools@$FLEET_NEW_SHA'    # v4.2.0 keep this note\r\n      - uses: org/tools@$FLEET_NEW_SHA  #  v4.2.0   keep 🚀  \r\n      - uses: org/tools@$FLEET_NEW_SHA # v4.2.0 (build only)\r\n      - uses: org/tools@$FLEET_NEW_SHA # v4.2.0"
+        assert std.sys.Fs.read_text(file)? == expected
+        assert fleet_cli(root, ["audit"], 0)?.get("stats")?.get("issues")?.as_u64() == .Some(0)
+        assert fleet_cli(root, ["update"], 0)?.encode() == "[]"
+        std.sys.write_text(file, source)?
+        std.sys.write_text(dir.join(".github/actioneer.toml")?, "pin = 'auto'\n")?
+        let plan = fleet_cli(root, ["update"], 0)?
+        assert plan.len() == 3
+        assert issue_field(plan.at(0)?.get("to")?, "label") == "v4.2.0"
+        assert issue_field(plan.at(1)?.get("to")?, "pin") == FLEET_NEW_SHA
+        assert issue_field(plan.at(1)?.get("from")?, "version") == "v4.1.0"
+        assert issue_field(plan.at(1)?.get("to")?, "label").contains("v4.2.0 (")
+        let preview = fleet_cli(root, ["update", "--dry-run"], 0)?
+        assert std.sys.Fs.read_text(file)? == source
+        let applied = fleet_cli(root, ["update", "--apply"], 0)?
+        assert applied.get("applied")?.encode() == preview.get("applied")?.encode()
+        assert std.sys.Fs.read_text(file)? == source.replace("v4.1.0", "v4.2.0").replace(FLEET_OLD_SHA, FLEET_NEW_SHA)
+        assert fleet_cli(root, ["update"], 0)?.encode() == "[]"
+        assert fleet_cli(root, ["update", "--pin", "sha"], 0)?.len() == 3
+    }
+}
+
+test "individual_tag_refs_win_over_a_stale_tag_index_in_either_workflow_order" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        let dir = fleet_workspace(1, "")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let routes = fleet_tag_routes("v4.1.0", [("v4", FLEET_OLD_SHA), ("v4.1.0", FLEET_OLD_SHA), ("v4.2.0", FLEET_OLD_SHA)])?
+        routes.push(MockRoute { path: "/repos/org/tools/git/ref/tags/v4", body: github_fixture("git_ref_branch_main.json")? })
+        provide { std.sys.Env.Overlay(github_fixture_env("$root/cache")?) } {
+            with_mock_github(routes) { url =>
+                let config = Config { github_api: .Some(url.clone()) }
+                let _ = github_list_tags(config, "org", "tools")?
+                let _ = github_resolve_ref(config, "org", "tools", "v4")?
+                let pins: Vec<str> = ["v4", "v4.1.0"]
+                for i in 0..2 {
+                    let source = "jobs:\n  build:\n    steps:\n      - uses: org/tools@${pins[i]}\n      - uses: org/tools@${pins[1 - i]}\n"
+                    std.sys.write_text(dir.join(FLEET_FIRST)?, source)?
+                    let scan = scan_workspace(Invocation { command: "update", config: config.clone(), paths: ["$root/.github/workflows"] }).value()?
+                    let row = scan.audit.workflows[0].references[i]
+                    assert row.resolved.current.sha == FLEET_NEW_SHA && row.planned.is_none()
+                    let plan = fleet_cli(root, ["update"], 0)?
+                    assert plan.len() == 1 && issue_field(plan.at(0)?, "action") == "org/tools@v4.1.0"
+                }
+            }?
+        }
+    }
+}
+
+test "auto_falls_back_to_the_exact_version_when_the_alias_is_too_young" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        let dir = fleet_workspace(1, "jobs:\n  build:\n    steps:\n      - uses: org/tools@v4.1\n")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let list = checkout_releases()?
+        list.push(Release { tag_name: "v4.2", published_at: "9999-06-01T00:00:00Z", prerelease: false })
+        let routes = fleet_routes()?
+        routes[0].path = "/repos/org/tools/git/ref/tags/v4.1"
+        routes[1].body = std.json.encode(list)
+        let config = Config { pin: .Auto, min_release_age: .Some(CliDuration { amount: 7, unit: "d" }) }
+        let scan = fleet_scan(dir.path(), routes, config)?.value()?
+        assert scan.rows.len() == 1 && scan.rows[0].plan.to_ref == "v4.2.0"
+        let _ = fleet_cli(dir.path(), ["update", "--apply", "--pin", "auto", "--min-release-age", "7d"], 0)?
+        let _ = fleet_cli(dir.path(), ["audit", "--pin", "auto", "--min-release-age", "7d"], 0)?
+    }
+}
+
+test "auto_moves_only_to_matching_published_aliases_at_the_requested_level" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        let dir = fleet_workspace(1, "jobs:\n  build:\n    steps:\n      - uses: org/tools@v4\n      - uses: org/tools/sub@v4.1\n")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let routes = fleet_tag_routes("v4", [
+            ("v4", FLEET_OLD_SHA), ("v4.1", FLEET_OLD_SHA), ("v4.2", FLEET_NEW_SHA), ("v4.2.0", FLEET_NEW_SHA),
+            ("v5", FLEET_NEW_SHA), ("v5.1", FLEET_OLD_SHA), ("v5.1.0", FLEET_NEW_SHA),
+        ])?
+        let _ = fleet_scan(root, routes, Config {})?.value()?
+        let levels: Vec<(str, u64)> = [("patch", 2), ("minor", 1), ("major", 0)]
+        for (level, blocked) in levels {
+            let audit = fleet_cli(root, ["audit", "--pin", "auto", "--update", level.clone()], 1)?
+            assert audit.get("stats")?.get("config_blocked")?.as_u64() == .Some(blocked)
+        }
+        assert fleet_cli(root, ["update", "--pin", "auto", "--update", "patch"], 0)?.encode() == "[]"
+        let minor = fleet_cli(root, ["update", "--pin", "auto", "--update", "minor"], 0)?
+        assert minor.len() == 1 && issue_field(minor.at(0)?.get("to")?, "pin") == "v4.2"
+        let major = fleet_cli(root, ["update", "--pin", "auto", "--update", "major"], 0)?
+        assert issue_field(major.at(0)?.get("to")?, "pin") == "v5"
+        assert issue_field(major.at(1)?.get("to")?, "pin") == "v5.1.0"
+    }
+}
+
+test "a_missing_alias_falls_back_to_the_release_but_a_server_error_blocks_the_update" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        let source = "jobs:\n  build:\n    steps:\n      - uses: org/tools@v4.1 # v4.1.0-rc.1 build\n"
+        let statuses: Vec<u64> = [404, 503]
+        for status in statuses {
+            let dir = fleet_workspace(1, source)?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let routes = fleet_routes()?
+            routes[0].path = "/repos/org/tools/git/ref/tags/v4.1"
+            routes.push(MockRoute { path: "/repos/org/tools/git/ref/tags/v4.2", status, body: "unavailable" })
+            let scan = fleet_scan(dir.path(), routes, Config { pin: .Auto })?.value()?
+            let _ = scan_issue(scan.audit.workflows[0].references[0], "comment-mismatch")?
+            if status == 503 {
+                assert scan.rows.is_empty() && scan.unresolved == 1
+                continue
+            }
+            assert scan.rows.len() == 1 && scan.rows[0].plan.to_ref == "v4.2.0"
+            let _ = fleet_cli(dir.path(), ["update", "--pin", "auto", "--apply"], 0)?
+            assert std.sys.Fs.read_text(dir.join(FLEET_FIRST)?)? == source.replace("@v4.1 # v4.1.0-rc.1", "@v4.2.0 # v4.2.0")
+        }
+    }
+}
+
+test "tags_never_bypass_release_age_or_hide_a_failed_fetch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = fleet_workspace(2, FLEET_MIXED)?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let routes = fleet_tag_routes("v4.1.0", [])?
+        let config = Config { min_release_age: .Some(CliDuration { amount: 7, unit: "d" }) }
+        let gated = fleet_scan(dir.path(), routes.slice(0, 2), config)?.value()?
+        assert gated.rows.is_empty() && gated.unresolved == 0
+        let broken = MockRoute { path: FLEET_TAGS, status: 503, body: "down" }
+        let scan = fleet_scan(dir.path(), [broken], Config {})?.value()?
+        assert scan.unresolved == 6
+        for workflow in scan.audit.workflows {
+            for row in workflow.references {
+                if row.resolved.located.reference.owner.is_none() { continue }
+                assert issue_field(scan_issue(row, "resolution-failed")?, "message").contains("tag list")
+            }
+        }
+    }
+}
+
+test "composite_actions_are_scanned_once_and_explicit_targets_never_expand" {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks } {
+        let dir = fleet_workspace(1, "jobs:\n  build:\n    steps:\n      - uses: ./tools/build\n      - uses: org/tools@v4.1.0\n")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let manifest = "runs:\n  using: composite\n  steps:\n    - uses: ./tools/build\n    - uses: org/tools/lint@v4.1.0\n"
+        let files: Vec<(str, str)> = [
+            ("action.yml", manifest.clone()),
+            (".github/actions/check/action.yml", manifest.clone()),
+            ("tools/build/action.yaml", manifest.replace("./tools/build", "./tools/lint")),
+            ("tools/lint/action.yml", manifest),
+        ]
+        for (path, prior) in files {
+            let file = dir.join(path)?
+            std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+            std.sys.write_text(file, prior)?
+        }
+        // Warm the cache, then run default discovery in the isolated process cwd.
+        let _ = fleet_scan(root, fleet_routes()?, Config {})?.value()?
+        let audit = fleet_cli(root, ["audit"], 1)?.get("stats")?
+        assert audit.get("workflows")?.as_u64() == .Some(5) && audit.get("planned")?.as_u64() == .Some(5)
+        let scoped = fleet_cli(root, ["update", ".github/workflows", "--apply"], 0)?
+        assert scoped.get("applied")?.len() == 1
+        for (path, prior) in files { assert std.sys.Fs.read_text(dir.join(path)?)? == prior }
+        let applied = fleet_cli(root, ["update", "--pin", "auto", "--apply"], 0)?
+        assert applied.get("applied")?.len() == 4
+        for (path, prior) in files {
+            assert std.sys.Fs.read_text(dir.join(path)?)? == prior.replace("v4.1.0", "v4.2.0")
+        }
+        assert fleet_cli(root, ["update", "--pin", "auto"], 0)?.encode() == "[]"
+    }
+}

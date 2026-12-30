@@ -1,0 +1,118 @@
+namespace actioneer
+
+priv struct MockRoute {
+    path: str
+    status: u64 = 200
+    body: str
+}
+
+priv fn github_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("testdata/github/$name")?
+}
+
+// Use with Env.Overlay. A stray request to the default endpoint fails token validation before curl starts.
+priv fn github_fixture_env(root: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("ACTIONEER_CACHE", root)?.set("GITHUB_TOKEN", "not a real token")?
+}
+
+@derive(Copy)
+priv struct MockGithubOptions {
+    first_batch: u64 = 1
+    expected: Option<view Vec<str>> = .None
+    requests: Option<view std.sync.Mutex<Vec<str>>> = .None
+}
+
+priv fn assert_mock_requests(requests: std.sync.Mutex<Vec<str>>, expected: Vec<str>) needs { std.r#test.Asserts } {
+    let actual = requests.with { mut log => log.clone() }
+    let paths = expected.clone()
+    actual.sort()
+    paths.sort()
+    assert actual == paths
+}
+
+/// Serve on loopback. Hold replies until the first batch is in flight, then reply immediately.
+/// By default each route must be requested once, in any order. The callback gets the base URL.
+@inline
+priv fn with_mock_github<T>(routes: Vec<MockRoute>, run: str -> T from { run } fails E,
+    options: MockGithubOptions = MockGithubOptions {}) -> T
+    needs { std.sys.Net, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let log = std.sync.Mutex.new<Vec<str>>([])
+    defer { let _ = std.sync.Mutex.into_inner(move log) }
+    let requests: view std.sync.Mutex<Vec<str>> = options.requests ?? log
+    let paths = routes.map { route => route.path.clone() }
+    let expected: view Vec<str> = options.expected ?? paths
+    scope {
+        let stop = std.tasks.scope_token()
+        let server = fork { mock_github_serve(listener, routes, options.first_batch, requests) }
+        defer {
+            // Interrupt accept even if the client issued fewer requests than expected.
+            stop.cancel()
+            std.tasks.Task.join_ok(move server)
+            assert_mock_requests(requests, expected)
+        }
+        run("http://127.0.0.1:$port")?
+    }
+}
+
+priv fn mock_github_serve(listener: std.os.Fd, routes: Vec<MockRoute>, first_batch: u64,
+    requests: std.sync.Mutex<Vec<str>>) needs { std.sys.Net } {
+    let batch_size = first_batch
+    loop {
+        let streams = Vec.new_linear<std.os.Fd>()
+        let replies: Vec<str> = []
+        for _ in 0..batch_size {
+            let stream = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+            let path = mock_github_request(stream) ?? "invalid GitHub request headers"
+            replies.push(mock_github_response(routes, path))
+            requests.with { mut log => log.push(move path) }
+            streams.push_linear(move stream)
+        }
+        let complete = replies.len() == batch_size
+        let i: u64 = 0
+        for stream in move streams {
+            if complete { std.sys.Net.send(stream, replies[i]) ?? () }
+            std.sys.Net.close_quiet(move stream)
+            i += 1
+        }
+        if !complete { break }
+        batch_size = 1
+    }
+}
+
+priv fn mock_github_request(stream: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 16384 && std.sys.Net.recv_upto(stream, mut bytes, 4096)? > 0 {
+        let text = bytes.to_str()?
+        if !text.contains("\r\n\r\n") { continue }
+        let lines = text.lines()
+        let request = lines[0].split(" ")
+        let headers: Map<str, str> = Map.new()
+        for line in lines {
+            if line.is_empty() { break }
+            let header = line.split_once(":") catch { NotFound { .. } => continue }
+            let name = std.text.ascii_lower_str(header.before)
+            if name == "authorization" { fail std.sys.io(.Invalid, "unexpected GitHub credentials") }
+            headers.insert(move name, header.after.trim())
+        }
+        if request.len() == 3 && request[0] == "GET" &&
+            headers.lookup("accept") == .Some("application/vnd.github+json") &&
+            headers.lookup("x-github-api-version") == .Some("2022-11-28") &&
+            headers.lookup("user-agent") == .Some("actioneer/0.2.0") {
+            return request[1].clone()
+        }
+        break
+    }
+    fail std.sys.io(.Invalid, "invalid GitHub fixture request")
+}
+
+priv fn mock_github_response(routes: Vec<MockRoute>, path: str) -> str {
+    for route in routes {
+        if route.path == path {
+            return "HTTP/1.1 ${route.status} Fixture\r\nContent-Type: application/json\r\nContent-Length: ${route.body.len()}\r\nConnection: close\r\n\r\n${route.body}"
+        }
+    }
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+}
